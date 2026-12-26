@@ -534,6 +534,133 @@ def store_library_item(library_dir, workshop_id, records):
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def collect_internal_dependencies(entries):
+    """Build dependency records for require/loadModAfter without guessing Workshop IDs."""
+    by_modid = {}
+    for entry in entries:
+        mod_id = str(entry.get("mod_id", "")).strip().casefold()
+        if mod_id:
+            by_modid.setdefault(mod_id, entry)
+
+    records = []
+    seen = set()
+    for entry in entries:
+        info = entry.get("info") or {}
+        owner_title = str(entry.get("title") or entry.get("mod_id") or "Неизвестный мод")
+        owner_mod_id = str(entry.get("mod_id") or "")
+        owner_workshop_id = str(entry.get("workshop_id") or "")
+        for key in ("require", "loadmodafter"):
+            raw = str(info.get(key, "")).replace("\\", " ").replace("/", " ")
+            for token in dict.fromkeys(
+                value.strip() for value in re.split(r"[,;\s]+", raw) if value.strip()
+            ):
+                normalized = token.casefold()
+                dependency = by_modid.get(normalized)
+                record_key = (owner_workshop_id, owner_mod_id, key, normalized)
+                if record_key in seen:
+                    continue
+                seen.add(record_key)
+                if dependency is entry:
+                    continue
+                records.append({
+                    "owner_title": owner_title,
+                    "owner_mod_id": owner_mod_id,
+                    "owner_workshop_id": owner_workshop_id,
+                    "dependency_mod_id": token,
+                    "source": f"mod.info:{key}",
+                    "workshop_id": str(dependency.get("workshop_id", "")) if dependency else "",
+                    "status": "найдена" if dependency else "отсутствует",
+                    "details": (
+                        f"Внутренний Mod ID найден среди загруженных модов."
+                        if dependency
+                        else "Внутренний Mod ID не найден среди загруженных модов; "
+                             "Workshop ID не создаётся автоматически."
+                    ),
+                })
+    return records
+
+
+def apply_collection_to_mods_folder(
+    destination_root,
+    desired_sources,
+    previously_managed,
+    state_file_marker=None,
+):
+    """Transactionally make the launcher-managed Mods folder match a collection.
+
+    Unknown/user folders are never touched. Only previously managed folder names
+    and names in desired_sources are part of this transaction.
+    """
+    destination = Path(destination_root).expanduser()
+    destination.mkdir(parents=True, exist_ok=True)
+    desired = {}
+    for source, folder_name in desired_sources:
+        source = Path(source)
+        name = safe_folder_name(folder_name)
+        if not source.is_dir() or not has_mod_info(source):
+            raise RuntimeError(f"Мод «{folder_name}» отсутствует в проверенной библиотеке.")
+        if name in desired:
+            raise RuntimeError(f"Папка мода «{name}» конфликтует с другой модом коллекции.")
+        desired[name] = source
+
+    old_names = {safe_folder_name(name) for name in (previously_managed or [])}
+    affected = old_names | set(desired)
+    transaction = destination.parent / f".pzdownloads-switch-{uuid.uuid4().hex}"
+    snapshot = transaction / "snapshot"
+    transaction.mkdir(parents=True)
+    snapshot.mkdir()
+    moved_old = {}
+    staged = {}
+
+    try:
+        for name in sorted(affected):
+            old = destination / name
+            if not old.exists():
+                continue
+            if old.is_symlink():
+                raise RuntimeError(f"Папка «{name}» является символической ссылкой; переключение отменено.")
+            copy = snapshot / name
+            shutil.copytree(old, copy)
+            moved_old[name] = copy
+
+        for name, source in desired.items():
+            stage = transaction / f"stage-{name}"
+            shutil.copytree(source, stage)
+            staged[name] = stage
+
+        for name in sorted(affected):
+            old = destination / name
+            if old.exists():
+                old_stage = transaction / f"remove-{name}"
+                os.replace(old, old_stage)
+
+        try:
+            for name, stage in staged.items():
+                os.replace(stage, destination / name)
+        except Exception:
+            for name in staged:
+                target = destination / name
+                if target.exists():
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink()
+            for name, copy in moved_old.items():
+                target = destination / name
+                if not target.exists():
+                    shutil.copytree(copy, target)
+            raise
+
+        for name in sorted(affected):
+            removed = transaction / f"remove-{name}"
+            if removed.exists():
+                shutil.rmtree(removed)
+        return list(desired)
+    finally:
+        if transaction.exists():
+            shutil.rmtree(transaction, ignore_errors=True)
+
+
 def install_mod_safely(source, destination_root, folder_name, workshop_id, mod_id=""):
     """Stage and verify a mod; preserve any replaced destination as a backup."""
     source = Path(source)

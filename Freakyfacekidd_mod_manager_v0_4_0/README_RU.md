@@ -1,4 +1,4 @@
-# Pz Downloads v0.4.0
+# Pz Downloads v0.5.0
 
 Pz Downloads — Tkinter-приложение для управления модами Project Zomboid. Проект сохраняет Python/Tkinter и существующий формат данных коллекций.
 
@@ -17,6 +17,14 @@ Pz Downloads — Tkinter-приложение для управления мод
 - Установка использует staging и сохраняет заменённую папку вне каталога модов: `<родитель mods>/.pzdownloads-backups/<имя mods>/<имя-мода>-<суффикс>`. При ошибке переименования код пытается восстановить прежнюю папку.
 - ZIP распаковывается с проверкой traversal, абсолютных путей, ссылок, дубликатов, целостности и предельного размера. Повреждённый файл состояния не сбрасывается и не перезаписывается; сохранение состояния атомарное.
 - Ошибки приложения записываются в `pz_downloads.log` внутри каталога данных пользователя.
+- Реальное применение коллекции к активной папке Mods Project Zomboid с сохранением неизвестных пользовательских папок.
+- Переключение коллекций использует проверенную библиотеку и не повторно загружает Steam Workshop.
+- Безопасный откат переключения при ошибке на полпути.
+- Разделение Steam Workshop Required Items и внутренних зависимостей `require`/`loadModAfter`, включая привязку к зависимому моду.
+- Подробности предупреждений без скрытых общих сообщений.
+- Светлая и тёмная темы с сохранением выбора.
+- Фирменная иконка Pz Downloads с подписью by FreakyFacekidd.
+- Поддержка заглушки обложки для модов и активная подготовка локальной обложки без блокировки интерфейса.
 
 ## Запуск и сборка на Windows
 
@@ -50,7 +58,7 @@ python -m py_compile main.py mod_manager_core.py test_mod_manager_core.py test_m
 
 `test_windows_gui` на Windows создаёт настоящий Tk root и страницы, переключает навигацию и автоматически закрывает окно. На других платформах этот тест пропускается. Headless UI-тесты проверяют собранные страницы, command bindings и вызовы основных callback, но не заменяют ручную проверку интерфейса.
 
-Последняя проверка в Linux-среде разработки: `python -m unittest discover -v` — 52 теста, 51 прошёл, 1 пропущен (только Windows GUI smoke); команда `python -m py_compile main.py mod_manager_core.py test_mod_manager_core.py test_mod_manager_ui.py test_worker_pipeline.py test_ui_support.py test_windows_gui.py` завершилась без ошибок.
+Последняя проверка в Linux-среде разработки: `python -m unittest discover -v` — 58 тестов, 57 прошли, 1 пропущен (только Windows GUI smoke); команда `python -m py_compile main.py mod_manager_core.py test_mod_manager_core.py test_mod_manager_ui.py test_worker_pipeline.py test_ui_support.py test_windows_gui.py` завершилась без ошибок.
 
 ### Разделение типов проверки
 
@@ -59,6 +67,7 @@ python -m py_compile main.py mod_manager_core.py test_mod_manager_core.py test_m
 - **Live SteamCMD:** Linux SteamCMD bootstrap скачан во временную папку и проверен по SHA-256 `cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c`. Запуск `steamcmd.sh +quit` завершился exit code 126: `linux32/steamcmd: cannot execute binary file: Exec format error`. Anonymous login и Workshop download не выполнялись; пользовательские игровые папки не затрагивались.
 - **Windows CI/GUI/EXE:** workflow и реальный Windows Tk smoke test добавлены, но их выполнение ещё не подтверждено. Windows EXE пока не собран и не протестирован.
 - **Project Zomboid:** игру не запускали. Автоматические тесты подтверждают только логику чтения метаданных, не фактическую совместимость или порядок загрузки внутри игры.
+- **Проверка живой версии:** публичная проверка Steam страницы и загрузка через SteamCMD зависят от доступа и запуска в Windows runner; статичные данные не используются для догадки Workshop ID.
 
 ## Ручной Windows checklist
 
