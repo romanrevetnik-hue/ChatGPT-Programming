@@ -10,6 +10,9 @@ import threading
 import time
 import urllib.request
 import uuid
+import urllib.error
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -20,11 +23,14 @@ from mod_manager_core import (
     decode_collection_payload,
     dedupe_workshop_ids,
     discover_mod_records,
+    discover_legacy_managed_mod_folders,
+    find_mod_roots,
     hash_tree,
     import_collection_into_state,
     install_mod_safely,
     library_item_sources,
     parse_required_workshop_ids,
+    read_mod_info,
     safe_extract_zip,
     store_library_item,
     unique_mod_folder_names,
@@ -32,13 +38,35 @@ from mod_manager_core import (
 
 APP_ID = "108600"
 APP_NAME = "Pz Downloads"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 ASSET_DIR = Path(__file__).resolve().parent / "assets"
 STEAMCMD_URL = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip"
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FreakyFacekiddModManager"
 STATE_FILE = APP_DATA / "manager_state.json"
 LOGGER = logging.getLogger("pz_downloads")
 LOGGER.addHandler(logging.NullHandler())
+STEAM_REQUEST_LIMIT = 2
+STEAM_REQUEST_SEMAPHORE = threading.BoundedSemaphore(STEAM_REQUEST_LIMIT)
+STEAM_RETRY_ATTEMPTS = 3
+
+
+class SteamRateLimitError(RuntimeError):
+    """Steam refused dependency lookup requests because of rate limiting."""
+
+
+def _retry_after_seconds(value):
+    if not value:
+        return None
+    try:
+        return max(0, float(value))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 def configure_logging():
@@ -65,18 +93,37 @@ def parse_workshop_id(value):
     raise ValueError("Вставь ссылку Steam Workshop или числовой Workshop ID.")
 
 
-def scrape_required_workshop_ids(workshop_id):
+def scrape_required_workshop_ids(workshop_id, max_attempts=STEAM_RETRY_ATTEMPTS):
+    max_attempts = max(1, min(int(max_attempts), STEAM_RETRY_ATTEMPTS))
     url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
     req = urllib.request.Request(
-        url, headers={"User-Agent": "PzDownloads/0.4.0 (+public Workshop dependency lookup)"}
+        url, headers={"User-Agent": "PzDownloads/0.5.1 (+public Workshop dependency lookup)"}
     )
-    with urllib.request.urlopen(req, timeout=25) as response:
-        if response.status != 200:
-            raise RuntimeError(f"Steam Workshop вернул HTTP {response.status}.")
-        html = response.read().decode("utf-8", errors="ignore")
-    if not html.strip():
-        raise RuntimeError("Steam Workshop вернул пустую страницу.")
-    return parse_required_workshop_ids(html, workshop_id)
+    for attempt in range(1, max_attempts + 1):
+        retry_after = None
+        try:
+            with STEAM_REQUEST_SEMAPHORE:
+                with urllib.request.urlopen(req, timeout=25) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"Steam Workshop вернул HTTP {response.status}.")
+                    html = response.read().decode("utf-8", errors="ignore")
+            if not html.strip():
+                raise RuntimeError("Steam Workshop вернул пустую страницу.")
+            return parse_required_workshop_ids(html, workshop_id)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429:
+                raise
+            headers = exc.headers or exc.hdrs
+            retry_after = _retry_after_seconds(
+                headers.get("Retry-After") if headers is not None else None
+            )
+            if attempt == max_attempts:
+                raise SteamRateLimitError(
+                    "Не удалось проверить зависимость: Steam временно ограничил запросы"
+                ) from exc
+        if attempt < max_attempts:
+            delay = min(retry_after if retry_after is not None else 2 ** attempt, 60)
+            time.sleep(delay)
 
 
 class ModManager:
@@ -127,6 +174,10 @@ class ModManager:
         self.active_page = "Главная"
         self.nav_buttons = {}
         self._style()
+        try:
+            self.root.bind_all("<Map>", self._theme_mapped_widget, add="+")
+        except (AttributeError, tk.TclError):
+            pass
         self._build()
         self.refresh_collections()
         self.refresh_mods()
@@ -168,8 +219,7 @@ class ModManager:
             ) from exc
 
     def save_state(self):
-        applied = self.state.get("applied_collection")
-        self.state["active_collection"] = applied or self.state.get("active_collection") or self.current_collection
+        self.state["active_collection"] = self.current_collection
         self.state["game_version"] = self.game_version.get()
         self.state["destination"] = self.destination.get()
         self.state["game_directory"] = self.game_directory.get()
@@ -204,6 +254,10 @@ class ModManager:
             "progress": "#70a7e8" if dark else "#397bd1",
             "field": "#202b3a" if dark else "#ffffff",
             "border": "#39465a" if dark else "#dce3eb",
+            "root": "#111827" if dark else "#f5f7fa",
+            "card": "#202b3a" if dark else "#ffffff",
+            "text": "#e6edf7" if dark else "#263449",
+            "muted": "#aab7c7" if dark else "#718096",
         }
         style.configure(
             "Treeview", background=palette["tree_bg"], fieldbackground=palette["tree_bg"],
@@ -226,67 +280,219 @@ class ModManager:
             "Horizontal.TProgressbar", troughcolor=palette["trough"],
             background=palette["progress"], bordercolor=palette["border"],
         )
+        for name in (
+            "TFrame", "TLabel", "TButton", "TEntry", "TCheckbutton",
+            "TRadiobutton", "TNotebook", "TLabelframe", "TLabelframe.Label",
+            "TScale", "TSeparator", "Vertical.TScrollbar", "Horizontal.TScrollbar",
+        ):
+            style.configure(
+                name, background=palette["root"], foreground=palette["text"],
+                fieldbackground=palette["field"], bordercolor=palette["border"],
+                troughcolor=palette["trough"],
+            )
+        style.configure(
+            "TNotebook.Tab", background=palette["card"],
+            foreground=palette["text"], padding=(10, 6),
+        )
+        style.map(
+            "TButton",
+            background=[("pressed", "#344155" if dark else "#e5eaf0"),
+                        ("active", "#344155" if dark else "#f1f5f9")],
+            foreground=[("disabled", palette["muted"])],
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", palette["field"])],
+            foreground=[("readonly", palette["text"])],
+            selectbackground=[("readonly", "#31556f" if dark else "#dcecff")],
+            selectforeground=[("readonly", "#ffffff" if dark else "#173b66")],
+        )
 
     def _apply_theme(self):
         dark = self.theme.get() == "dark"
-        root_bg = "#111827" if dark else "#f5f7fa"
-        sidebar_bg = "#17202e" if dark else "#ffffff"
-        card_bg = "#202b3a" if dark else "#ffffff"
-        text = "#e6edf7" if dark else "#263449"
-        muted = "#aab7c7" if dark else "#718096"
-        border = "#344155" if dark else "#e5eaf0"
-        self.root.configure(bg=root_bg)
+        palette = {
+            "root": "#111827" if dark else "#f5f7fa",
+            "sidebar": "#17202e" if dark else "#ffffff",
+            "card": "#202b3a" if dark else "#ffffff",
+            "border": "#344155" if dark else "#e5eaf0",
+            "separator": "#344155" if dark else "#edf0f4",
+            "text": "#e6edf7" if dark else "#263449",
+            "button_text": "#e6edf7" if dark else "#314158",
+            "muted": "#aab7c7" if dark else "#718096",
+            "field": "#202b3a" if dark else "#ffffff",
+            "button_hover": "#344155" if dark else "#f1f5f9",
+            "entry_border": "#344155" if dark else "#dce3eb",
+            "accent": "#397bd1",
+        }
+        self._theme_widget(self.root, palette)
 
         def walk(widget):
-            if not hasattr(widget, "winfo_children"):
-                return
             try:
                 children = widget.winfo_children()
             except (AttributeError, tk.TclError):
                 children = getattr(widget, "children", {}).values()
             for child in children:
+                self._theme_widget(child, palette)
                 walk(child)
-            if getattr(widget, "_ff_theme_managed", False):
-                return
-            try:
-                cls = widget.winfo_class()
-            except (AttributeError, tk.TclError):
-                cls = widget.__class__.__name__
-            try:
-                if cls in ("Frame", "TFrame"):
-                    widget.configure(bg=sidebar_bg if child_theme_sidebar(widget) else
-                                     (card_bg if child_theme_card(widget) else root_bg))
-                elif cls in ("Label", "TLabel"):
-                    widget.configure(bg=widget.cget("bg") if widget.cget("bg") not in (
-                        "#f5f7fa", "#ffffff", "#eaf2fc", "#17202e", "#202b3a"
-                    ) else root_bg)
-                    if dark:
-                        widget.configure(fg=text)
-                elif cls in ("Button", "TButton"):
-                    if dark and str(widget.cget("bg")) not in ("#397bd1", "#2f6fc1"):
-                        widget.configure(bg="#202b3a", fg=text, activebackground="#344155",
-                                         activeforeground="#ffffff")
-                elif cls in ("Entry", "TEntry"):
-                    widget.configure(bg=card_bg, fg=text, insertbackground=text,
-                                     highlightbackground=border)
-            except (AttributeError, tk.TclError):
-                pass
-
-        def child_theme_sidebar(widget):
-            return False
-
-        def child_theme_card(widget):
-            return False
 
         walk(self.root)
         self._style()
+
+    def _theme_widget(self, widget, palette):
+        try:
+            cls = widget.winfo_class()
+        except (AttributeError, tk.TclError):
+            cls = widget.__class__.__name__
+        keys = (
+            "bg", "fg", "activebackground", "activeforeground", "insertbackground",
+            "highlightbackground", "highlightcolor", "selectbackground",
+            "selectforeground", "troughcolor",
+        )
+        originals = getattr(widget, "_pz_theme_original", None)
+        if originals is None:
+            originals = {}
+            for key in keys:
+                try:
+                    originals[key] = widget.cget(key)
+                except (AttributeError, tk.TclError):
+                    continue
+            try:
+                widget._pz_theme_original = originals
+            except AttributeError:
+                return
+
+        original_bg = str(originals.get("bg", ""))
+        parent = getattr(widget, "master", None)
+        parent_role = getattr(parent, "_pz_theme_role", None)
+        bg_roles = {
+            "#f5f7fa": "root", "#111827": "root",
+            "#ffffff": "sidebar" if parent_role == "sidebar" else "card",
+            "#17202e": "sidebar", "#202b3a": "card", "#e5eaf0": "border",
+            "#edf0f4": "separator", "#eaf2fc": "button_hover",
+            "#397bd1": "accent", "#2f6fc1": "accent",
+        }
+        role = getattr(
+            widget, "_pz_theme_role",
+            bg_roles.get(original_bg.lower(), parent_role or "card"),
+        )
+        try:
+            widget._pz_theme_role = role
+        except AttributeError:
+            pass
+
+        dark = self.theme.get() == "dark"
+        ttk_classes = {
+            "TButton", "TLabel", "TFrame", "Treeview", "TCombobox",
+            "TEntry", "Progressbar", "TProgressbar", "Scrollbar",
+            "TCheckbutton", "TRadiobutton", "TNotebook", "TNotebook.Tab",
+            "TLabelframe", "TLabelframe.Label", "TScale", "TSeparator",
+        }
+        if cls in ttk_classes:
+            self._theme_ttk_widget(widget, cls, role, palette, dark)
+            return
+
+        fg_value = str(originals.get("fg", "")).lower()
+        dark_fg = {
+            "#203149": palette["text"], "#1e2c40": palette["text"],
+            "#263449": palette["text"], "#27364b": palette["text"],
+            "#314158": palette["button_text"], "#526176": palette["muted"],
+            "#536278": palette["muted"], "#596a80": palette["muted"],
+            "#637187": palette["muted"], "#69788d": palette["muted"],
+            "#6c7b8e": palette["muted"], "#718096": palette["muted"],
+            "#758398": palette["muted"], "#8290a2": palette["muted"],
+            "#9aa5b3": palette["muted"], "#ffffff": "#ffffff",
+        }
+        options = {}
+        if "bg" in originals:
+            options["bg"] = palette.get(role, originals["bg"])
+        if "fg" in originals:
+            options["fg"] = dark_fg.get(fg_value, originals["fg"]) if dark else originals["fg"]
+        if "activebackground" in originals:
+            active = str(originals["activebackground"]).lower()
+            options["activebackground"] = (
+                palette["button_hover"] if active not in ("#2f6fc1", "#397bd1")
+                else "#2f6fc1"
+            )
+        if "activeforeground" in originals:
+            options["activeforeground"] = "#ffffff" if dark else originals["activeforeground"]
+        if "insertbackground" in originals:
+            options["insertbackground"] = palette["text"] if dark else originals["insertbackground"]
+        if "highlightbackground" in originals:
+            options["highlightbackground"] = palette["entry_border"] if dark else originals["highlightbackground"]
+        if "highlightcolor" in originals:
+            options["highlightcolor"] = "#80a8df" if not dark else "#70a7e8"
+        for key in ("selectbackground", "troughcolor"):
+            if key in originals and originals[key]:
+                options[key] = "#31556f" if dark else originals[key]
+        if "selectforeground" in originals and originals["selectforeground"]:
+            options["selectforeground"] = "#ffffff" if dark else originals["selectforeground"]
+        if cls in ("Entry", "Text", "Listbox"):
+            options.update(
+                bg=palette["field"], fg=palette["text"],
+                insertbackground=palette["text"],
+                selectbackground="#31556f" if dark else "#dcecff",
+                selectforeground="#ffffff" if dark else "#173b66",
+            )
+        if options:
+            try:
+                widget.configure(**options)
+            except (AttributeError, tk.TclError):
+                pass
+
+    def _theme_ttk_widget(self, widget, cls, role, palette, dark):
+        try:
+            style = ttk.Style()
+            style_name = f"Pz{role.title()}.{cls}"
+            background = palette.get(role, palette["card"])
+            text = palette["text"]
+            style.configure(
+                style_name, background=background, foreground=text,
+                fieldbackground=palette["field"], bordercolor=palette["border"],
+                troughcolor=palette["border"],
+            )
+            if cls == "Treeview":
+                style.configure(
+                    f"{style_name}.Heading",
+                    background="#222d3d" if dark else "#f2f5f8",
+                    foreground="#b9c6d8" if dark else "#637187",
+                )
+                style.map(
+                    style_name,
+                    background=[("selected", "#31556f" if dark else "#dcecff")],
+                    foreground=[("selected", "#ffffff" if dark else "#173b66")],
+                )
+            elif cls == "TCombobox":
+                style.map(
+                    style_name,
+                    fieldbackground=[("readonly", palette["field"])],
+                    foreground=[("readonly", text)],
+                )
+            widget.configure(style=style_name)
+        except (AttributeError, tk.TclError):
+            LOGGER.exception("Could not apply ttk theme to %s", cls)
+
+    def _theme_mapped_widget(self, event):
+        self._theme_widget(event.widget, {
+            "root": "#111827" if self.theme.get() == "dark" else "#f5f7fa",
+            "sidebar": "#17202e" if self.theme.get() == "dark" else "#ffffff",
+            "card": "#202b3a" if self.theme.get() == "dark" else "#ffffff",
+            "border": "#344155" if self.theme.get() == "dark" else "#e5eaf0",
+            "separator": "#344155" if self.theme.get() == "dark" else "#edf0f4",
+            "text": "#e6edf7" if self.theme.get() == "dark" else "#263449",
+            "button_text": "#e6edf7" if self.theme.get() == "dark" else "#314158",
+            "muted": "#aab7c7" if self.theme.get() == "dark" else "#718096",
+            "field": "#202b3a" if self.theme.get() == "dark" else "#ffffff",
+            "button_hover": "#344155" if self.theme.get() == "dark" else "#f1f5f9",
+            "entry_border": "#344155" if self.theme.get() == "dark" else "#dce3eb",
+            "accent": "#397bd1",
+        })
 
     def set_theme(self, theme):
         if theme not in ("light", "dark"):
             return
         self.theme.set(theme)
-        self.save_state()
         self._apply_theme()
+        self.save_state()
         self.status.set("Тёмная тема включена." if theme == "dark" else "Светлая тема включена.")
 
     def label(self, parent, text="", size=10, color="#526176", bold=False, **kwargs):
@@ -307,13 +513,28 @@ class ModManager:
             highlightthickness=1, highlightbackground="#dce3eb",
             highlightcolor="#9bbce6", **kwargs,
         )
-        btn.bind("<Enter>", lambda _event: btn.configure(bg=hover))
-        btn.bind("<Leave>", lambda _event: btn.configure(bg=bg))
+        btn._pz_theme_primary = primary
+        btn.bind(
+            "<Enter>",
+            lambda _event: btn.configure(
+                bg="#2f6fc1" if primary else
+                ("#344155" if self.theme.get() == "dark" else "#f1f5f9")
+            ),
+        )
+        btn.bind(
+            "<Leave>",
+            lambda _event: btn.configure(
+                bg="#397bd1" if primary else
+                ("#202b3a" if self.theme.get() == "dark" else "#ffffff")
+            ),
+        )
         return btn
 
     def card(self, parent, padding=18):
         border = tk.Frame(parent, bg="#e5eaf0", padx=1, pady=1)
+        border._pz_theme_role = "border"
         inner = tk.Frame(border, bg="#ffffff", padx=padding, pady=padding)
+        inner._pz_theme_role = "card"
         inner.pack(fill="both", expand=True)
         return border, inner
 
@@ -349,6 +570,7 @@ class ModManager:
         shell.pack(fill="both", expand=True)
 
         sidebar = tk.Frame(shell, bg="#ffffff", width=218, padx=16, pady=19)
+        sidebar._pz_theme_role = "sidebar"
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
         self.label(sidebar, "Pz Downloads", 17, "#203149", True).pack(anchor="w", padx=5)
@@ -701,43 +923,97 @@ class ModManager:
 
     def _active_mods_directory(self):
         configured = self.destination.get().strip()
-        if configured:
-            destination = Path(configured).expanduser()
-            if destination.exists():
-                return destination
-        game_directory = self.game_directory.get().strip()
-        if game_directory:
-            game_dir = Path(game_directory).expanduser()
-            for candidate in (game_dir / "mods", game_dir):
-                if candidate.exists():
-                    return candidate
         return Path(configured).expanduser() if configured else None
 
     def apply_collection(self, launch=False):
         destination = self._active_mods_directory()
+        selected_collection = self.current_collection
+        if launch:
+            game_dir = self.game_directory.get().strip()
+            if not game_dir:
+                messagebox.showerror(
+                    "Запуск игры",
+                    "Сначала укажи папку Project Zomboid в настройках.",
+                )
+                self.status.set("Запуск отменён: папка Project Zomboid не настроена.")
+                LOGGER.error(
+                    "Launch cancelled for collection %r: game directory is not configured",
+                    selected_collection,
+                )
+                return False
+            game_path = Path(game_dir).expanduser()
+            executable = next(
+                (
+                    game_path / name for name in
+                    ("ProjectZomboid64.exe", "ProjectZomboid.exe", "projectzomboid64")
+                    if (game_path / name).is_file()
+                ),
+                None,
+            )
+            if executable is None:
+                messagebox.showerror(
+                    "Запуск игры",
+                    f"В указанной папке не найден исполняемый файл Project Zomboid:\n{game_path}",
+                )
+                self.status.set("Запуск отменён: исполняемый файл игры не найден.")
+                LOGGER.error(
+                    "Launch cancelled for collection %r: executable not found in %s",
+                    selected_collection, game_path,
+                )
+                return False
         if destination is None:
             messagebox.showerror(
                 "Папка игры",
-                "Путь к папке модов или папке игры не найден. "
-                "Настрой папку установки модов или папку Project Zomboid.",
+                "Папка активных модов не настроена. Выбери папку Mods пользователя "
+                "Project Zomboid в настройках.",
             )
             self.status.set("Не удалось применить коллекцию: папка игры не настроена.")
+            LOGGER.error(
+                "Collection %r was not applied: active Mods destination is not configured",
+                selected_collection,
+            )
             return False
         desired_sources = []
-        for mod in self.mods:
-            cached = library_item_sources(self.library_dir, mod["workshop_id"])
-            if not cached:
+        self.status.set(f"Проверяю коллекцию «{selected_collection}» перед применением…")
+        for mod in self.state["collections"].get(selected_collection, []):
+            workshop_id = str(mod.get("workshop_id", ""))
+            try:
+                cached = library_item_sources(self.library_dir, workshop_id)
+            except Exception as exc:
+                LOGGER.exception(
+                    "Could not inspect library item %s for collection %r",
+                    workshop_id, selected_collection,
+                )
                 messagebox.showerror(
                     "Применение коллекции",
-                    f"Мод «{mod.get('title') or mod['workshop_id']}» отсутствует "
-                    "в проверенной библиотеке. Сначала скачай коллекцию.",
+                    f"Не удалось проверить мод Workshop {workshop_id}.\n"
+                    f"Коллекция: {selected_collection}\n"
+                    f"Библиотека: {self.library_dir}\nОшибка: {exc}",
                 )
-                self.status.set("Не удалось применить коллекцию: есть отсутствующие моды.")
+                self.status.set(
+                    f"Не удалось проверить файлы коллекции «{selected_collection}»."
+                )
+                return False
+            if not cached:
+                error = (
+                    f"Мод «{mod.get('title') or workshop_id}» "
+                    f"(Workshop {workshop_id}) отсутствует или повреждён "
+                    "в библиотеке лаунчера."
+                )
+                LOGGER.error(
+                    "Collection %r could not be applied; missing library item %s; destination=%s",
+                    selected_collection, workshop_id, destination,
+                )
+                messagebox.showerror(
+                    "Применение коллекции",
+                    f"{error}\nВыбранная коллекция: {selected_collection}\n"
+                    f"Папка назначения: {destination}\n"
+                    "Сначала скачай коллекцию. Файлы активных модов не изменены.",
+                )
+                self.status.set(f"Не удалось применить коллекцию «{selected_collection}».")
                 return False
             for source in cached:
-                records = discover_mod_records(
-                    mod["workshop_id"], source, self.game_version.get()
-                )
+                records = discover_mod_records(workshop_id, source, self.game_version.get())
                 record_mod_id = (
                     records[0]["mod_id"] if records else ""
                 )
@@ -746,49 +1022,81 @@ class ModManager:
                     record_mod_id or mod.get("mod_id") or source.name,
                 ))
 
+        desired_names = [name for _source, name in desired_sources]
+        LOGGER.info(
+            "Applying collection %r: mods=%s destination=%s",
+            selected_collection, desired_names, destination,
+        )
         try:
+            previously_managed = set(
+                self.state.get("managed_mod_folders", [])
+            )
+            previously_managed.update(discover_legacy_managed_mod_folders(
+                destination,
+                self.state.get("collections", {}),
+                self.library_dir,
+            ))
             managed = apply_collection_to_mods_folder(
                 destination,
                 desired_sources,
-                self.state.get("managed_mod_folders", []),
+                previously_managed,
             )
         except Exception as exc:
             LOGGER.exception("Collection application failed")
-            messagebox.showerror("Применение коллекции", str(exc))
-            self.status.set("Применение коллекции не удалось; коллекция не активирована.")
+            messagebox.showerror(
+                "Применение коллекции",
+                f"Не удалось применить коллекцию «{selected_collection}».\n"
+                f"Найденные моды: {', '.join(desired_names) or 'нет'}\n"
+                f"Папка назначения: {destination}\nОшибка: {exc}\n"
+                "Коллекция не отмечена активной; запуск игры отменён.",
+            )
+            self.status.set(
+                f"Применение «{selected_collection}» не удалось; коллекция не активирована."
+            )
             return False
 
+        previous_applied = self.state.get("applied_collection")
+        previous_managed = self.state.get("managed_mod_folders", [])
         self.state["managed_mod_folders"] = managed
-        self.state["applied_collection"] = self.current_collection
-        self.save_state()
-        self.status.set(f"Коллекция «{self.current_collection}» применена.")
+        self.state["applied_collection"] = selected_collection
+        try:
+            self.save_state()
+        except Exception as exc:
+            LOGGER.exception("Could not save applied collection state")
+            if previous_applied is None:
+                self.state.pop("applied_collection", None)
+            else:
+                self.state["applied_collection"] = previous_applied
+            self.state["managed_mod_folders"] = previous_managed
+            self.status.set(
+                f"Моды применены, но состояние коллекции «{selected_collection}» "
+                "не сохранено; запуск отменён."
+            )
+            messagebox.showerror(
+                "Сохранение состояния",
+                f"Моды применены в {destination}, но не удалось сохранить активную "
+                f"коллекцию: {exc}\nИгра не запущена.",
+            )
+            return False
+        LOGGER.info(
+            "Applied collection %r successfully: mods=%s destination=%s",
+            selected_collection, desired_names, destination,
+        )
+        self.status.set(
+            f"Коллекция «{selected_collection}» применена: "
+            f"{', '.join(desired_names) or 'моды удалены'} → {destination}"
+        )
 
         if launch:
-            game_dir = self.game_directory.get().strip()
-            if not game_dir:
-                messagebox.showwarning(
-                    "Запуск игры",
-                    "Коллекция применена, но папка игры не настроена.",
-                )
-                return True
-            game_path = Path(game_dir).expanduser()
-            executable = None
-            for name in ("ProjectZomboid64.exe", "ProjectZomboid.exe", "projectzomboid64"):
-                candidate = game_path / name
-                if candidate.is_file():
-                    executable = candidate
-                    break
-            if executable is None:
-                messagebox.showerror(
-                    "Запуск игры",
-                    "Коллекция применена, но исполняемый файл Project Zomboid не найден.",
-                )
-                return True
             try:
                 subprocess.Popen([str(executable)], cwd=str(game_path),
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except Exception as exc:
+                LOGGER.exception("Could not launch Project Zomboid after applying collection")
                 messagebox.showerror("Запуск игры", f"Не удалось запустить Project Zomboid: {exc}")
+                self.status.set(
+                    f"Коллекция «{selected_collection}» применена, но игра не запущена: {exc}"
+                )
         return True
 
     def apply_and_play(self):
@@ -866,7 +1174,7 @@ class ModManager:
             archive = self.steamcmd_dir / "steamcmd.zip"
             request = urllib.request.Request(
                 STEAMCMD_URL,
-                headers={"User-Agent": "PzDownloads/0.4.0 SteamCMD bootstrap"},
+                headers={"User-Agent": "PzDownloads/0.5.1 SteamCMD bootstrap"},
             )
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
@@ -974,6 +1282,7 @@ class ModManager:
             by_wid = {str(m["workshop_id"]): m for m in initial}
             queue_ids = dedupe_workshop_ids(by_wid)
             scanned = set()
+            rate_limited_workshop_ids = set()
 
             # Required Items are Workshop IDs and are discovered recursively.
             index = 0
@@ -993,6 +1302,22 @@ class ModManager:
                                            "compatibility": "", "auto_added": True}
                             queue_ids.append(dep)
                             self.emit("dependency", dep)
+                except SteamRateLimitError as exc:
+                    rate_limited_workshop_ids.add(wid)
+                    LOGGER.warning(
+                        "Steam rate-limited Required Items lookup for Workshop %s", wid
+                    )
+                    self.emit("dependency_status", {
+                        "owner_workshop_id": wid,
+                        "owner_title": by_wid.get(wid, {}).get("title") or wid,
+                        "owner_mod_id": by_wid.get(wid, {}).get("mod_id", ""),
+                        "dependency_mod_id": "Required Items",
+                        "source": "Steam Workshop",
+                        "workshop_id": "",
+                        "status": "проверка временно недоступна",
+                        "details": str(exc),
+                    })
+                    self.emit("warning", wid, str(exc))
                 except Exception as exc:
                     self.emit(
                         "warning", wid,
@@ -1056,16 +1381,25 @@ class ModManager:
                 )
 
             # These are internal PZ Mod IDs only; they are not converted to Workshop IDs.
+            dest = Path(destination).expanduser()
+            installed_mod_ids = set()
+            if dest.is_dir():
+                for mod_root in find_mod_roots(dest):
+                    mod_id = str(read_mod_info(mod_root).get("id", "")).strip()
+                    if mod_id:
+                        installed_mod_ids.add(mod_id)
             by_modid = {}
             for entry in entries:
                 if entry["mod_id"]:
-                    by_modid[entry["mod_id"].lower()] = entry
+                    by_modid[entry["mod_id"].casefold()] = entry
 
             # Build dependency edges: dependency -> dependent mod.
             edges = {id(entry): set() for entry in entries}
             indegree = {id(entry): 0 for entry in entries}
             missing = []
-            dependency_records = collect_internal_dependencies(entries)
+            dependency_records = collect_internal_dependencies(
+                entries, installed_mod_ids, rate_limited_workshop_ids
+            )
             for dep in dependency_records:
                 dep_status = dep["status"]
                 self.emit("dependency_status", dep)
@@ -1107,18 +1441,23 @@ class ModManager:
                 self.emit("warning", "", "В зависимостях обнаружен цикл; часть модов установлена в исходном порядке.")
 
             # Install only verified library copies, preserving destination conflicts.
-            dest = Path(destination).expanduser()
             dest.mkdir(parents=True, exist_ok=True)
             installed_by_wid = {}
             for entry in ordered:
                 wid = entry["workshop_id"]
                 self.emit("status", f"Устанавливаю проверенный мод: {entry['title']}…")
-                install_mod_safely(
+                installed_path = install_mod_safely(
                     entry["library_source"], dest, entry["folder_name"],
                     wid, entry["mod_id"],
                 )
+                entry["installed"] = True
+                self.emit("managed_folder", installed_path.name)
                 installed_by_wid[wid] = installed_by_wid.get(wid, 0) + 1
 
+            for dep in collect_internal_dependencies(
+                entries, installed_mod_ids, rate_limited_workshop_ids
+            ):
+                self.emit("dependency_status", dep)
             for wid, installed_count in installed_by_wid.items():
                 self.emit("item_status", wid, f"Загружен · установлено модов: {installed_count}")
             for wid, token, key, reason in missing:
@@ -1174,18 +1513,27 @@ class ModManager:
                     for mod in self.state["collections"].setdefault(collection_name, []):
                         if mod["workshop_id"] == dep["owner_workshop_id"]:
                             dependencies = mod.setdefault("dependencies", [])
-                            if not any(
-                                item.get("dependency_mod_id") == dep["dependency_mod_id"]
+                            existing = next((
+                                item for item in dependencies
+                                if item.get("dependency_mod_id", "").casefold()
+                                == dep["dependency_mod_id"].casefold()
                                 and item.get("source") == dep["source"]
-                                for item in dependencies
-                            ):
+                            ), None)
+                            if existing is None:
                                 dependencies.append(dep)
-                            if dep["status"] == "отсутствует":
-                                warning = (
-                                    f"{dep['owner_title']}: не удалось найти зависимость "
-                                    f"{dep['dependency_mod_id']} ({dep['source']}). "
-                                    f"{dep['details']}"
-                                )
+                            else:
+                                existing.update(dep)
+                            if dep["status"] in (
+                                "отсутствует", "проверка временно недоступна"
+                            ):
+                                if dep["status"] == "отсутствует":
+                                    warning = (
+                                        f"{dep['owner_title']}: не удалось найти зависимость "
+                                        f"{dep['dependency_mod_id']} ({dep['source']}). "
+                                        f"{dep['details']}"
+                                    )
+                                else:
+                                    warning = str(dep["details"])
                                 warnings = mod.setdefault("warnings", [])
                                 if warning not in warnings:
                                     warnings.append(warning)
@@ -1213,6 +1561,14 @@ class ModManager:
                 elif kind == "dependency_note":
                     wid, token, key, reason = data
                     self._handle_dependency_note(wid, token, key, reason)
+                elif kind == "managed_folder":
+                    folder_name = data[0]
+                    managed = self.state.setdefault("managed_mod_folders", [])
+                    if folder_name.casefold() not in {
+                        item.casefold() for item in managed
+                    }:
+                        managed.append(folder_name)
+                        self.save_state()
                 elif kind == "warning":
                     wid, warning = data
                     collection_name = getattr(self, "download_collection", self.current_collection)

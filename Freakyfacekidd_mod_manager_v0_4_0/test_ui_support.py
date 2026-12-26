@@ -2,6 +2,7 @@
 
 import sys
 import types
+from types import SimpleNamespace
 
 
 class FakeVar:
@@ -21,6 +22,7 @@ class FakeWidget:
         self.options = dict(options)
         self.children = []
         self.bindings = {}
+        self.global_bindings = {}
         self.rows = {}
         self.selected = ()
         self.after_calls = []
@@ -56,6 +58,13 @@ class FakeWidget:
 
     def bind(self, event, callback):
         self.bindings[event] = callback
+
+    def bind_all(self, event, callback, add=None):
+        self.global_bindings.setdefault(event, []).append(callback)
+
+    def event_generate(self, event, widget=None):
+        for callback in self.global_bindings.get(event, ()):
+            callback(SimpleNamespace(widget=widget or self))
 
     def tkraise(self):
         return None
@@ -141,14 +150,17 @@ class FakeWidget:
 
 
 class FakeStyle:
+    configured = {}
+    mapped = {}
+
     def theme_use(self, _theme):
         return None
 
-    def configure(self, *_args, **_kwargs):
-        return None
+    def configure(self, style, **options):
+        self.configured.setdefault(style, {}).update(options)
 
-    def map(self, *_args, **_kwargs):
-        return None
+    def map(self, style, **options):
+        self.mapped.setdefault(style, {}).update(options)
 
 
 def _install_tkinter_stub():

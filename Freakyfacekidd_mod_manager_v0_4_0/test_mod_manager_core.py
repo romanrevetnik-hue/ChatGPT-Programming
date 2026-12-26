@@ -1,4 +1,5 @@
 import tempfile
+import shutil
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -10,6 +11,7 @@ from mod_manager_core import (
     collect_internal_dependencies,
     decode_collection_payload,
     dedupe_workshop_ids,
+    discover_legacy_managed_mod_folders,
     discover_mod_records,
     find_mod_roots,
     import_collection_into_state,
@@ -285,6 +287,45 @@ class LibraryTests(unittest.TestCase):
             (sources[0] / "file.txt").write_text("changed", encoding="utf-8")
             self.assertEqual(library_item_sources(root / "library", "123456"), [])
 
+    def test_legacy_launcher_install_is_recovered_only_by_status_and_exact_hash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workshop = root / "source" / "123456"
+            source = root / "source" / "123456" / "alpha"
+            self.write_mod(source, "alpha", "same")
+            store_library_item(
+                root / "library", "123456",
+                discover_mod_records("123456", workshop, "42.23"),
+            )
+            cached = library_item_sources(root / "library", "123456")[0]
+            installed = root / "mods" / cached.name
+            shutil.copytree(cached, installed)
+            collections = {"Previously downloaded": [{
+                "workshop_id": "123456", "status": "Загружен · установлено модов: 1",
+            }]}
+
+            self.assertEqual(
+                discover_legacy_managed_mod_folders(
+                    root / "mods", collections, root / "library"
+                ),
+                ["alpha"],
+            )
+            (installed / "file.txt").write_text("user changed", encoding="utf-8")
+            self.assertEqual(
+                discover_legacy_managed_mod_folders(
+                    root / "mods", collections, root / "library"
+                ),
+                [],
+            )
+            collections["Previously downloaded"][0]["status"] = "Ожидает загрузки"
+            shutil.copyfile(cached / "file.txt", installed / "file.txt")
+            self.assertEqual(
+                discover_legacy_managed_mod_folders(
+                    root / "mods", collections, root / "library"
+                ),
+                [],
+            )
+
     def test_incomplete_library_item_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "library" / "123456" / "foo"
@@ -478,6 +519,57 @@ class LibraryTests(unittest.TestCase):
 
             self.assertTrue((mods / "alpha" / "mod.info").is_file())
             self.assertFalse((mods / "beta").exists())
+
+    def test_apply_collection_preserves_unmanaged_conflicting_user_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods = root / "mods"
+            source = root / "library" / "alpha"
+            self.write_mod(source, "alpha", "launcher version")
+            user_folder = mods / "alpha"
+            self.write_mod(user_folder, "alpha", "user version")
+
+            with self.assertRaisesRegex(RuntimeError, "пользовательские файлы"):
+                apply_collection_to_mods_folder(mods, [(source, "alpha")], [])
+
+            self.assertEqual((user_folder / "file.txt").read_text(), "user version")
+            self.assertEqual(
+                [path.name for path in mods.iterdir()],
+                ["alpha"],
+            )
+
+    def test_apply_collection_refuses_missing_source_without_changing_managed_mods(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods = root / "mods"
+            old = mods / "old"
+            self.write_mod(old, "old", "keep")
+            missing = root / "library" / "missing"
+
+            with self.assertRaisesRegex(RuntimeError, "отсутствует"):
+                apply_collection_to_mods_folder(mods, [(missing, "missing")], ["old"])
+
+            self.assertEqual((old / "file.txt").read_text(), "keep")
+
+    def test_apply_collection_copy_error_preserves_active_collection_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods = root / "mods"
+            old = mods / "old"
+            source = root / "library" / "new"
+            self.write_mod(old, "old", "active")
+            self.write_mod(source, "new", "next")
+
+            with mock.patch(
+                "mod_manager_core.shutil.copytree",
+                side_effect=OSError("simulated copy failure"),
+            ):
+                with self.assertRaisesRegex(OSError, "simulated copy failure"):
+                    apply_collection_to_mods_folder(mods, [(source, "new")], ["old"])
+
+            self.assertEqual((old / "file.txt").read_text(), "active")
+            self.assertFalse((mods / "new").exists())
+            self.assertEqual(list(root.glob(".pzdownloads-switch-*")), [])
 
 
 class ZipSafetyTests(unittest.TestCase):

@@ -534,13 +534,23 @@ def store_library_item(library_dir, workshop_id, records):
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def collect_internal_dependencies(entries):
+def collect_internal_dependencies(
+    entries,
+    installed_mod_ids=(),
+    temporarily_unavailable_workshop_ids=(),
+):
     """Build dependency records for require/loadModAfter without guessing Workshop IDs."""
     by_modid = {}
     for entry in entries:
         mod_id = str(entry.get("mod_id", "")).strip().casefold()
         if mod_id:
             by_modid.setdefault(mod_id, entry)
+    installed_ids = {
+        str(mod_id).strip().casefold() for mod_id in installed_mod_ids if str(mod_id).strip()
+    }
+    temporarily_unavailable = {
+        str(workshop_id).strip() for workshop_id in temporarily_unavailable_workshop_ids
+    }
 
     records = []
     seen = set()
@@ -556,6 +566,7 @@ def collect_internal_dependencies(entries):
             ):
                 normalized = token.casefold()
                 dependency = by_modid.get(normalized)
+                installed = normalized in installed_ids
                 record_key = (owner_workshop_id, owner_mod_id, key, normalized)
                 if record_key in seen:
                     continue
@@ -569,15 +580,51 @@ def collect_internal_dependencies(entries):
                     "dependency_mod_id": token,
                     "source": f"mod.info:{key}",
                     "workshop_id": str(dependency.get("workshop_id", "")) if dependency else "",
-                    "status": "найдена" if dependency else "отсутствует",
+                    "status": (
+                        "установлена" if installed or dependency and dependency.get("installed")
+                        else "найдена" if dependency
+                        else "проверка временно недоступна"
+                        if owner_workshop_id in temporarily_unavailable
+                        else "отсутствует"
+                    ),
                     "details": (
-                        f"Внутренний Mod ID найден среди загруженных модов."
+                        f"Внутренний Mod ID найден среди уже установленных модов."
+                        if installed
+                        else f"Внутренний Mod ID найден среди загруженных модов."
                         if dependency
+                        else "Не удалось проверить зависимость: Steam временно ограничил запросы."
+                        if owner_workshop_id in temporarily_unavailable
                         else "Внутренний Mod ID не найден среди загруженных модов; "
                              "Workshop ID не создаётся автоматически."
                     ),
                 })
     return records
+
+
+def discover_legacy_managed_mod_folders(destination_root, collections, library_dir):
+    """Recover exact 0.5.0 installs from their persisted installed status and cache hashes."""
+    destination = Path(destination_root).expanduser()
+    managed = set()
+    for mods in collections.values():
+        for mod in mods:
+            if not str(mod.get("status", "")).startswith("Загружен"):
+                continue
+            workshop_id = str(mod.get("workshop_id", ""))
+            for source in library_item_sources(library_dir, workshop_id):
+                candidates = (
+                    source.name,
+                    safe_folder_name(f"{source.name}_{workshop_id}"),
+                )
+                for name in candidates:
+                    target = destination / name
+                    if (
+                        target.is_dir()
+                        and not target.is_symlink()
+                        and hash_tree(target) == hash_tree(source)
+                    ):
+                        managed.add(target.name)
+                        break
+    return sorted(managed, key=str.casefold)
 
 
 def apply_collection_to_mods_folder(
@@ -594,70 +641,104 @@ def apply_collection_to_mods_folder(
     destination = Path(destination_root).expanduser()
     destination.mkdir(parents=True, exist_ok=True)
     desired = {}
+    desired_folded = set()
     for source, folder_name in desired_sources:
         source = Path(source)
         name = safe_folder_name(folder_name)
         if not source.is_dir() or not has_mod_info(source):
             raise RuntimeError(f"Мод «{folder_name}» отсутствует в проверенной библиотеке.")
-        if name in desired:
+        if name.casefold() in desired_folded:
             raise RuntimeError(f"Папка мода «{name}» конфликтует с другой модом коллекции.")
+        desired_folded.add(name.casefold())
         desired[name] = source
 
     old_names = {safe_folder_name(name) for name in (previously_managed or [])}
-    affected = old_names | set(desired)
+    old_folded = {name.casefold() for name in old_names}
+    existing_by_folded = {path.name.casefold(): path for path in destination.iterdir()}
+    retained_unmanaged = set()
+    for name, source in desired.items():
+        existing = existing_by_folded.get(name.casefold())
+        if existing is None or name.casefold() in old_folded:
+            continue
+        if existing.is_symlink() or not existing.is_dir():
+            raise RuntimeError(
+                f"Папка назначения «{existing}» уже существует и не управляется лаунчером."
+            )
+        if hash_tree(existing) != hash_tree(source):
+            raise RuntimeError(
+                f"Папка «{existing}» уже содержит пользовательские файлы. "
+                "Она не изменена; выбери другое имя или папку назначения."
+            )
+        retained_unmanaged.add(name.casefold())
+
+    affected = old_names | {
+        name for name in desired if name.casefold() not in retained_unmanaged
+    }
     transaction = destination.parent / f".pzdownloads-switch-{uuid.uuid4().hex}"
-    snapshot = transaction / "snapshot"
     transaction.mkdir(parents=True)
-    snapshot.mkdir()
-    moved_old = {}
     staged = {}
+    removed_paths = {}
+    installed_names = set()
+    keep_transaction = False
 
     try:
-        for name in sorted(affected):
-            old = destination / name
-            if not old.exists():
-                continue
-            if old.is_symlink():
-                raise RuntimeError(f"Папка «{name}» является символической ссылкой; переключение отменено.")
-            copy = snapshot / name
-            shutil.copytree(old, copy)
-            moved_old[name] = copy
-
         for name, source in desired.items():
+            if name.casefold() in retained_unmanaged:
+                continue
             stage = transaction / f"stage-{name}"
             shutil.copytree(source, stage)
+            if not has_mod_info(stage) or hash_tree(stage) != hash_tree(source):
+                raise RuntimeError(f"Проверка staged-копии «{name}» не пройдена.")
             staged[name] = stage
 
-        for name in sorted(affected):
-            old = destination / name
-            if old.exists():
+        try:
+            for name in sorted(affected):
+                old = existing_by_folded.get(name.casefold())
+                if old is None or not old.exists():
+                    continue
+                if old.is_symlink():
+                    raise RuntimeError(
+                        f"Папка «{old}» является символической ссылкой; переключение отменено."
+                    )
                 old_stage = transaction / f"remove-{name}"
                 os.replace(old, old_stage)
+                removed_paths[name] = old_stage
 
-        try:
             for name, stage in staged.items():
                 os.replace(stage, destination / name)
-        except Exception:
-            for name in staged:
+                installed_names.add(name)
+        except Exception as original_error:
+            rollback_errors = []
+            for name in installed_names:
                 target = destination / name
-                if target.exists():
-                    if target.is_dir():
+                try:
+                    if target.is_dir() and not target.is_symlink():
                         shutil.rmtree(target)
-                    else:
+                    elif target.exists() or target.is_symlink():
                         target.unlink()
-            for name, copy in moved_old.items():
-                target = destination / name
-                if not target.exists():
-                    shutil.copytree(copy, target)
+                except OSError as exc:
+                    rollback_errors.append(f"не удалось убрать {target}: {exc}")
+            for name, old_stage in removed_paths.items():
+                target = existing_by_folded[name.casefold()]
+                try:
+                    if old_stage.exists() and not target.exists():
+                        os.replace(old_stage, target)
+                except OSError as exc:
+                    rollback_errors.append(f"не удалось восстановить {target}: {exc}")
+            if rollback_errors:
+                keep_transaction = True
+                raise RuntimeError(
+                    f"{original_error}. Откат завершился с ошибками: "
+                    f"{'; '.join(rollback_errors)}. Сохранённые файлы: {transaction}"
+                ) from original_error
             raise
 
-        for name in sorted(affected):
-            removed = transaction / f"remove-{name}"
-            if removed.exists():
-                shutil.rmtree(removed)
-        return list(desired)
+        return sorted(
+            (name for name in desired if name.casefold() not in retained_unmanaged),
+            key=str.casefold,
+        )
     finally:
-        if transaction.exists():
+        if transaction.exists() and not keep_transaction:
             shutil.rmtree(transaction, ignore_errors=True)
 
 

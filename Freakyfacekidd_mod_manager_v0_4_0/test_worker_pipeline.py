@@ -1,15 +1,114 @@
 import io
 import queue
 import tempfile
+import threading
 import unittest
 import zipfile
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.error import HTTPError
 
 import test_ui_support  # installs a fake Tk module when the real _tkinter is absent
 import main
 from mod_manager_core import discover_mod_records, store_library_item
+
+
+class SteamRateLimitTests(unittest.TestCase):
+    def rate_limit(self, retry_after=None):
+        headers = Message()
+        if retry_after is not None:
+            headers["Retry-After"] = str(retry_after)
+        return HTTPError(
+            "https://steamcommunity.com/", 429, "Too Many Requests",
+            headers, io.BytesIO(),
+        )
+
+    class Response:
+        status = 200
+
+        def __init__(self, payload):
+            self.payload = io.BytesIO(payload)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, size=-1):
+            return self.payload.read(size)
+
+    def test_http_429_retries_and_honors_retry_after(self):
+        with mock.patch(
+            "main.urllib.request.urlopen",
+            side_effect=[self.rate_limit("7"), self.Response(
+                b'<div id="required_itemsList"><a href="/sharedfiles/filedetails/?id=123456"></a></div>'
+            )],
+        ) as urlopen, mock.patch("main.time.sleep") as sleep:
+            found = main.scrape_required_workshop_ids("999999")
+
+        self.assertEqual(found, ["123456"])
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(7.0)
+
+    def test_http_429_stops_after_bounded_retries(self):
+        with mock.patch(
+            "main.urllib.request.urlopen",
+            side_effect=self.rate_limit(),
+        ) as urlopen, mock.patch("main.time.sleep") as sleep:
+            with self.assertRaisesRegex(
+                main.SteamRateLimitError,
+                "Не удалось проверить зависимость: Steam временно ограничил запросы",
+            ):
+                main.scrape_required_workshop_ids("999999")
+
+        self.assertEqual(urlopen.call_count, main.STEAM_RETRY_ATTEMPTS)
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list],
+            [2, 4],
+        )
+
+    def test_concurrent_steam_http_requests_are_bounded(self):
+        active = 0
+        maximum = 0
+        lock = threading.Lock()
+        rendezvous = threading.Event()
+
+        def respond(*_args, **_kwargs):
+            nonlocal active, maximum
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+                if active == main.STEAM_REQUEST_LIMIT:
+                    rendezvous.set()
+            if not rendezvous.wait(2):
+                raise AssertionError("Steam request concurrency limit was not reached")
+            with lock:
+                active -= 1
+            return self.Response(b"<html></html>")
+
+        errors = []
+
+        def request():
+            try:
+                main.scrape_required_workshop_ids("999999")
+            except ValueError:
+                pass
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch("main.urllib.request.urlopen", side_effect=respond):
+            workers = [threading.Thread(target=request) for _ in range(4)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=3)
+
+        self.assertFalse(any(worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(maximum, main.STEAM_REQUEST_LIMIT)
 
 
 class WorkerPipelineTests(unittest.TestCase):
@@ -63,6 +162,10 @@ class WorkerPipelineTests(unittest.TestCase):
         run.assert_not_called()
         self.assertTrue((destination / "foo" / "mod.info").is_file())
         events = self.queued_events()
+        self.assertTrue(any(
+            event[0] == "managed_folder" and event[1][0] == "foo"
+            for event in events
+        ))
         self.assertTrue(any(
             event[0] == "item_status" and event[1][1].startswith("Загружен")
             for event in events
@@ -334,6 +437,58 @@ class WorkerPipelineTests(unittest.TestCase):
             for event in events
         ))
 
+    def test_required_items_rate_limit_is_temporary_not_missing_dependency(self):
+        self.cache_mod("111111", "Root", "root_mod", require="damnlib")
+        with mock.patch(
+            "main.scrape_required_workshop_ids",
+            side_effect=main.SteamRateLimitError(
+                "Не удалось проверить зависимость: Steam временно ограничил запросы"
+            ),
+        ):
+            self.app.worker([{"workshop_id": "111111"}], "42.23", str(self.root / "mods"))
+
+        events = self.queued_events()
+        self.assertTrue(any(
+            event[0] == "warning"
+            and event[1][1] == (
+                "Не удалось проверить зависимость: Steam временно ограничил запросы"
+            )
+            for event in events
+        ))
+        self.assertFalse(any(
+            event[0] == "dependency_status" and event[1][0]["status"] == "отсутствует"
+            for event in events
+        ))
+        temporary = [
+            event[1][0] for event in events
+            if event[0] == "dependency_status"
+            and event[1][0]["status"] == "проверка временно недоступна"
+        ]
+        self.assertEqual(
+            {record["dependency_mod_id"] for record in temporary},
+            {"Required Items", "damnlib"},
+        )
+        self.assertTrue(all(not record["workshop_id"] for record in temporary))
+        self.assertTrue((self.root / "mods" / "root_mod" / "mod.info").is_file())
+
+    def test_internal_dependency_matches_an_already_installed_mod_id(self):
+        self.cache_mod("111111", "Root", "root_mod", require="DamnLib")
+        installed = self.root / "mods" / "damnlib-folder"
+        self.make_mod(self.root / "mods", "damnlib-folder", "damnlib")
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]):
+            self.app.worker(
+                [{"workshop_id": "111111"}], "42.23", str(self.root / "mods")
+            )
+
+        records = [
+            event[1][0] for event in self.queued_events()
+            if event[0] == "dependency_status"
+            and event[1][0]["dependency_mod_id"] == "DamnLib"
+        ]
+        self.assertEqual([record["status"] for record in records], ["установлена", "установлена"])
+        self.assertEqual(records[0]["workshop_id"], "")
+        self.assertTrue((installed / "mod.info").is_file())
+
     def test_unresolved_internal_mod_id_emits_distinct_warning_event(self):
         self.cache_mod("111111", "Root", "root_mod", require="missing_internal_mod")
         with mock.patch("main.scrape_required_workshop_ids", return_value=[]):
@@ -346,6 +501,25 @@ class WorkerPipelineTests(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertEqual(warnings[0][1][0:3], ("111111", "missing_internal_mod", "mod.info:require"))
         self.assertIn("не создаётся", warnings[0][1][3])
+
+    def test_internal_dependency_progresses_from_found_to_installed(self):
+        self.cache_mod("111111", "Root", "root_mod", require="LibID")
+        self.cache_mod("222222", "Library", "libid")
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]):
+            self.app.worker(
+                [{"workshop_id": "111111"}, {"workshop_id": "222222"}],
+                "42.23",
+                str(self.root / "mods"),
+            )
+
+        records = [
+            event[1][0] for event in self.queued_events()
+            if event[0] == "dependency_status"
+        ]
+        self.assertEqual(
+            [record["status"] for record in records if record["dependency_mod_id"] == "LibID"],
+            ["найдена", "установлена"],
+        )
 
 
 if __name__ == "__main__":
