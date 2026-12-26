@@ -454,6 +454,11 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(records[0]["owner_title"], "Project Viewpoint")
         self.assertEqual(records[0]["dependency_mod_id"], "ZombieBuddy")
         self.assertEqual(records[0]["status"], "найдена")
+        self.assertEqual(records[0]["workshop_id"], "111")
+        self.assertEqual(
+            records[0]["workshop_url"],
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=111",
+        )
 
     def test_missing_dependency_does_not_guess_workshop_id(self):
         records = collect_internal_dependencies([{
@@ -464,6 +469,7 @@ class LibraryTests(unittest.TestCase):
         }])
         self.assertEqual(records[0]["status"], "отсутствует")
         self.assertEqual(records[0]["workshop_id"], "")
+        self.assertEqual(records[0]["workshop_url"], "")
 
     def test_apply_collection_switch_preserves_unknown_folder_and_removes_old_managed(self):
         with tempfile.TemporaryDirectory() as temp:

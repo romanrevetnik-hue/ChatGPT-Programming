@@ -221,10 +221,51 @@ class TkinterSmokeTests(unittest.TestCase):
 
         item = self.app.state["collections"]["Current"][0]
         self.assertEqual(item["dependencies"][0]["status"], "проверка временно недоступна")
-        self.assertEqual(
-            item["warnings"],
-            ["Не удалось проверить зависимость: Steam временно ограничил запросы"],
+        self.assertNotIn(
+            "Не удалось проверить зависимость: Steam временно ограничил запросы",
+            item.get("warnings", []),
         )
+
+    def test_dependency_check_runs_in_background_without_changing_collection(self):
+        self.app.state["collections"]["Current"] = [{
+            "workshop_id": "123456", "mod_id": "", "title": "Primary",
+        }]
+        captured = {}
+
+        class FakeThread:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def start(self):
+                captured["started"] = True
+
+        with mock.patch.object(main.threading, "Thread", FakeThread):
+            self.app.check_dependencies()
+
+        self.assertTrue(captured["started"])
+        self.assertEqual(captured["target"], self.app.dependency_worker)
+        self.assertEqual(
+            [item["workshop_id"] for item in self.app.state["collections"]["Current"]],
+            ["123456"],
+        )
+        self.assertTrue(self.app.dependency_busy)
+
+    def test_open_dependency_uses_only_exact_verified_url_or_shows_manual_search(self):
+        verified = {
+            "workshop_id": "123456",
+            "workshop_url": "https://steamcommunity.com/sharedfiles/filedetails/?id=123456",
+        }
+        with mock.patch.object(main.webbrowser, "open") as open_url:
+            self.app.open_dependency(verified)
+        open_url.assert_called_once_with(verified["workshop_url"])
+
+        unknown = {"dependency_mod_id": "KnownInternalId", "workshop_id": ""}
+        with mock.patch.object(main.webbrowser, "open") as open_url, \
+             mock.patch.object(main.messagebox, "showinfo") as showinfo:
+            self.app.open_dependency(unknown)
+        open_url.assert_not_called()
+        self.assertIn("KnownInternalId", showinfo.call_args.args[1])
+        self.assertIn("неизвестна", showinfo.call_args.args[1])
 
     def test_downloaded_mod_folders_are_persisted_as_launcher_managed(self):
         self.app.download_collection = "Current"
@@ -237,25 +278,13 @@ class TkinterSmokeTests(unittest.TestCase):
         )
         self.assertEqual(state["managed_mod_folders"], ["alpha"])
 
-    def test_required_item_event_is_added_to_collection_and_exported(self):
+    def test_required_item_event_does_not_add_dependency_to_collection(self):
         self.app.download_collection = "Current"
         self.app.events.put(("dependency", ("222222",)))
 
         self.app.poll_events()
 
-        auto_item = self.app.state["collections"]["Current"][0]
-        self.assertEqual(auto_item["workshop_id"], "222222")
-        self.assertTrue(auto_item["auto_added"])
-        export_path = self.root_dir / "required.pzcollection"
-        with mock.patch.object(
-            main.filedialog, "asksaveasfilename", return_value=str(export_path)
-        ):
-            self.app.export_collection()
-        payload = json.loads(export_path.read_text(encoding="utf-8"))
-        self.assertEqual(
-            [entry["workshop_id"] for entry in payload["mods"]],
-            ["222222"],
-        )
+        self.assertEqual(self.app.state["collections"]["Current"], [])
 
     def test_theme_is_saved_and_applied(self):
         nested_label = self.app.home_collection
@@ -313,10 +342,86 @@ class TkinterSmokeTests(unittest.TestCase):
             self.assertEqual(widget.cget("activebackground"), "#344155", name)
 
         self.app.set_theme("light")
-        for widget in widgets.values():
+        for name, widget in widgets.items():
             self.assertEqual(widget.cget("bg"), "#ffffff")
-            self.assertEqual(widget.cget("fg"), "#263449")
+            self.assertEqual(
+                widget.cget("fg"),
+                "#314158" if name == "Button" else "#263449",
+            )
             self.assertEqual(widget.cget("activebackground"), "#f1f5f9")
+
+    def test_buttons_keep_theme_across_interaction_states_and_theme_switches(self):
+        targets = (self.app.nav_buttons["Библиотека"], self.app.download_button)
+        for theme in ("dark", "light", "dark", "light", "dark"):
+            self.app.set_theme(theme)
+            dark = theme == "dark"
+            for button in targets:
+                self.app.set_button_state(button, "normal")
+                button.event_generate("<Enter>")
+                self.assertEqual(
+                    button.cget("bg"),
+                    "#344155" if dark else "#f1f5f9",
+                )
+                button.event_generate("<ButtonPress-1>")
+                self.assertEqual(
+                    button.cget("bg"),
+                    "#284b70" if dark else "#d2e5fb",
+                )
+                button.event_generate("<ButtonRelease-1>")
+                button.event_generate("<FocusIn>")
+                self.assertEqual(button.cget("highlightthickness"), 2)
+                button.event_generate("<FocusOut>")
+                self.assertEqual(button.cget("highlightthickness"), 1)
+                button.event_generate("<Leave>")
+                self.app.set_button_state(button, "disabled")
+                button.event_generate("<ButtonPress-1>")
+                self.assertEqual(
+                    button.cget("bg"),
+                    "#17202e" if dark else "#f2f5f8",
+                )
+                self.app.set_button_state(button, "normal")
+                button.event_generate("<Leave>")
+                self.assertEqual(
+                    button.cget("bg"),
+                    "#202b3a" if dark else "#ffffff",
+                )
+
+        self.app.set_theme("dark")
+        dynamic = self.app.button(self.app.root, "Dynamically created", lambda: None)
+        self.app.root.event_generate("<Map>", widget=dynamic)
+        dynamic.event_generate("<Enter>")
+        self.assertEqual(dynamic.cget("bg"), "#344155")
+        dynamic.event_generate("<ButtonPress-1>")
+        self.assertEqual(dynamic.cget("bg"), "#284b70")
+        self.app.set_button_state(dynamic, "disabled")
+        self.assertEqual(dynamic.cget("bg"), "#17202e")
+
+    def test_ttk_button_state_maps_are_theme_specific(self):
+        widget_type = type("TButton", (FakeWidget,), {})
+        widget = widget_type(self.app.root)
+        for theme in ("dark", "light"):
+            self.app.set_theme(theme)
+            self.app._theme_widget(widget, {
+                "root": "#111827" if theme == "dark" else "#f5f7fa",
+                "sidebar": "#17202e" if theme == "dark" else "#ffffff",
+                "card": "#202b3a" if theme == "dark" else "#ffffff",
+                "border": "#344155" if theme == "dark" else "#e5eaf0",
+                "separator": "#344155" if theme == "dark" else "#edf0f4",
+                "text": "#e6edf7" if theme == "dark" else "#263449",
+                "button_text": "#e6edf7" if theme == "dark" else "#314158",
+                "muted": "#aab7c7" if theme == "dark" else "#718096",
+                "field": "#202b3a" if theme == "dark" else "#ffffff",
+                "button_hover": "#344155" if theme == "dark" else "#f1f5f9",
+                "entry_border": "#344155" if theme == "dark" else "#dce3eb",
+                "accent": "#397bd1",
+            })
+            style_name = widget.cget("style")
+            state_map = FakeStyle.mapped[style_name]["background"]
+            states = {
+                state if isinstance(state, str) else state[0]
+                for state, _color in state_map
+            }
+            self.assertTrue({"disabled", "pressed", "active", "focus"}.issubset(states))
 
     def test_apply_collection_uses_library_without_starting_download(self):
         from mod_manager_core import discover_mod_records, store_library_item

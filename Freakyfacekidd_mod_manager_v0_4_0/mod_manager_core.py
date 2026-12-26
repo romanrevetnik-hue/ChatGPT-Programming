@@ -578,8 +578,15 @@ def collect_internal_dependencies(
                     "owner_mod_id": owner_mod_id,
                     "owner_workshop_id": owner_workshop_id,
                     "dependency_mod_id": token,
+                    "dependency_title": str(dependency.get("title", "")) if dependency else "",
                     "source": f"mod.info:{key}",
                     "workshop_id": str(dependency.get("workshop_id", "")) if dependency else "",
+                    "workshop_url": (
+                        f"https://steamcommunity.com/sharedfiles/filedetails/?id="
+                        f"{dependency.get('workshop_id', '')}"
+                        if dependency and str(dependency.get("workshop_id", "")).isdigit()
+                        else ""
+                    ),
                     "status": (
                         "установлена" if installed or dependency and dependency.get("installed")
                         else "найдена" if dependency

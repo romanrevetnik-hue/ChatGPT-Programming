@@ -56,13 +56,18 @@ class FakeWidget:
     def __getitem__(self, key):
         return self.options[key]
 
-    def bind(self, event, callback):
-        self.bindings[event] = callback
+    def bind(self, event, callback, add=None):
+        if add:
+            self.bindings.setdefault(event, []).append(callback)
+        else:
+            self.bindings[event] = [callback]
 
     def bind_all(self, event, callback, add=None):
         self.global_bindings.setdefault(event, []).append(callback)
 
     def event_generate(self, event, widget=None):
+        for callback in self.bindings.get(event, ()):
+            callback(SimpleNamespace(widget=widget or self))
         for callback in self.global_bindings.get(event, ()):
             callback(SimpleNamespace(widget=widget or self))
 
@@ -169,6 +174,7 @@ def _install_tkinter_stub():
     tk.Button = FakeWidget
     tk.Label = FakeWidget
     tk.Entry = FakeWidget
+    tk.Toplevel = FakeWidget
     tk.StringVar = FakeVar
     tk.TclError = RuntimeError
 
