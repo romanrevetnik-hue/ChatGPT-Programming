@@ -1,0 +1,352 @@
+import io
+import queue
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import test_ui_support  # installs a fake Tk module when the real _tkinter is absent
+import main
+from mod_manager_core import discover_mod_records, store_library_item
+
+
+class WorkerPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.app = main.ModManager.__new__(main.ModManager)
+        self.app.events = queue.Queue()
+        self.app.library_dir = self.root / "library"
+        self.app.steamcmd_dir = self.root / "steamcmd"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_mod(self, root, title, mod_id, version="42.23", require=""):
+        folder = root / title
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "mod.info").write_text(
+            f"name={title}\nid={mod_id}\nversionMin={version}\nrequire={require}\n",
+            encoding="utf-8",
+        )
+        (folder / "file.txt").write_text(f"content for {mod_id}", encoding="utf-8")
+        return folder
+
+    def cache_mod(self, workshop_id, title, mod_id, require=""):
+        source_root = self.root / "source" / workshop_id
+        self.make_mod(source_root, title, mod_id, require=require)
+        store_library_item(
+            self.app.library_dir,
+            workshop_id,
+            discover_mod_records(workshop_id, source_root, "42.23"),
+        )
+
+    def queued_events(self):
+        events = []
+        while True:
+            try:
+                events.append(self.app.events.get_nowait())
+            except queue.Empty:
+                return events
+
+    def test_verified_library_hit_skips_steamcmd(self):
+        self.cache_mod("123456", "Foo", "foo")
+        destination = self.root / "installed"
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd") as ensure, \
+             mock.patch("main.subprocess.run") as run:
+            self.app.worker([{"workshop_id": "123456"}], "42.23", str(destination))
+
+        ensure.assert_not_called()
+        run.assert_not_called()
+        self.assertTrue((destination / "foo" / "mod.info").is_file())
+        events = self.queued_events()
+        self.assertTrue(any(
+            event[0] == "item_status" and event[1][1].startswith("Загружен")
+            for event in events
+        ))
+
+    def test_missing_library_item_downloads_once_and_installs(self):
+        destination = self.root / "installed"
+        self.app.steamcmd_dir.mkdir(parents=True)
+
+        def fake_download(_command, **_kwargs):
+            download_root = (
+                self.app.steamcmd_dir / "steamapps" / "workshop"
+                / "content" / main.APP_ID / "123456"
+            )
+            self.make_mod(download_root, "Foo", "foo")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd", return_value=self.app.steamcmd_dir / "steamcmd.exe") as ensure, \
+             mock.patch("main.subprocess.run", side_effect=fake_download) as run:
+            self.app.worker([{"workshop_id": "123456"}], "42.23", str(destination))
+
+        ensure.assert_called_once()
+        run.assert_called_once()
+        self.assertTrue((destination / "foo" / "mod.info").is_file())
+        self.assertTrue((self.app.library_dir / "123456" / "foo" / ".ffmm_hash").is_file())
+        events = self.queued_events()
+        self.assertTrue(any(
+            event[0] == "item_status" and event[1][1].startswith("Загружен")
+            for event in events
+        ))
+
+    def test_corrupt_library_copy_triggers_download_and_safe_refresh(self):
+        self.cache_mod("123456", "Foo", "foo")
+        cached = self.app.library_dir / "123456" / "foo"
+        (cached / "file.txt").write_text("corrupt", encoding="utf-8")
+        self.app.steamcmd_dir.mkdir(parents=True)
+
+        def fake_download(_command, **_kwargs):
+            download_root = (
+                self.app.steamcmd_dir / "steamapps" / "workshop"
+                / "content" / main.APP_ID / "123456"
+            )
+            self.make_mod(download_root, "Foo", "foo")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd", return_value=self.app.steamcmd_dir / "steamcmd.exe") as ensure, \
+             mock.patch("main.subprocess.run", side_effect=fake_download) as run:
+            self.app.worker(
+                [{"workshop_id": "123456"}], "42.23", str(self.root / "installed")
+            )
+
+        ensure.assert_called_once()
+        run.assert_called_once()
+        repaired = self.app.library_dir / "123456" / "foo"
+        self.assertEqual((repaired / "file.txt").read_text(), "content for foo")
+        self.assertTrue((self.root / "installed" / "foo" / "mod.info").is_file())
+
+    def test_download_error_does_not_mark_item_installed(self):
+        self.app.steamcmd_dir.mkdir(parents=True)
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd", return_value=self.app.steamcmd_dir / "steamcmd.exe"), \
+             mock.patch("main.time.sleep"), \
+             mock.patch("main.subprocess.run", return_value=SimpleNamespace(
+                 returncode=8, stdout="failed", stderr=""
+             )):
+            self.app.worker([{"workshop_id": "123456"}], "42.23", str(self.root / "mods"))
+
+        events = self.queued_events()
+        self.assertTrue(any(event[0] == "error" for event in events))
+        self.assertFalse(any(
+            event[0] == "item_status" and event[1][1].startswith("Загружен")
+            for event in events
+        ))
+
+    def test_transient_steamcmd_failure_retries_then_installs(self):
+        self.app.steamcmd_dir.mkdir(parents=True)
+        calls = []
+
+        def fake_download(_command, **_kwargs):
+            calls.append(True)
+            if len(calls) == 1:
+                return SimpleNamespace(returncode=8, stdout="temporary failure", stderr="")
+            download_root = (
+                self.app.steamcmd_dir / "steamapps" / "workshop"
+                / "content" / main.APP_ID / "123456"
+            )
+            self.make_mod(download_root, "Foo", "foo")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd", return_value=self.app.steamcmd_dir / "steamcmd.exe"), \
+             mock.patch("main.time.sleep") as sleep, \
+             mock.patch("main.subprocess.run", side_effect=fake_download) as run:
+            self.app.worker([{"workshop_id": "123456"}], "42.23", str(self.root / "mods"))
+
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(2)
+        self.assertTrue((self.root / "mods" / "foo" / "mod.info").is_file())
+        events = self.queued_events()
+        self.assertFalse(any(event[0] == "error" for event in events))
+        self.assertTrue(any(
+            event[0] == "item_status" and event[1][1].startswith("Загружен")
+            for event in events
+        ))
+
+    def test_success_exit_with_partial_files_retries_before_install(self):
+        self.app.steamcmd_dir.mkdir(parents=True)
+        calls = []
+
+        def fake_download(_command, **_kwargs):
+            calls.append(True)
+            download_root = (
+                self.app.steamcmd_dir / "steamapps" / "workshop"
+                / "content" / main.APP_ID / "123456"
+            )
+            if len(calls) == 1:
+                download_root.mkdir(parents=True, exist_ok=True)
+                (download_root / "partial.bin").write_bytes(b"incomplete")
+            else:
+                self.make_mod(download_root, "Foo", "foo")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd", return_value=self.app.steamcmd_dir / "steamcmd.exe"), \
+             mock.patch("main.time.sleep"), \
+             mock.patch("main.subprocess.run", side_effect=fake_download) as run:
+            self.app.worker([{"workshop_id": "123456"}], "42.23", str(self.root / "mods"))
+
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue((self.root / "mods" / "foo" / "mod.info").is_file())
+
+    def test_success_exit_without_complete_mod_after_retries_is_not_success(self):
+        self.app.steamcmd_dir.mkdir(parents=True)
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd", return_value=self.app.steamcmd_dir / "steamcmd.exe"), \
+             mock.patch("main.time.sleep"), \
+             mock.patch("main.subprocess.run", return_value=SimpleNamespace(
+                 returncode=0, stdout="ok", stderr=""
+             )) as run:
+            self.app.worker([{"workshop_id": "123456"}], "42.23", str(self.root / "mods"))
+
+        self.assertEqual(run.call_count, 2)
+        events = self.queued_events()
+        self.assertTrue(any(event[0] == "error" for event in events))
+        self.assertFalse(any(
+            event[0] == "item_status" and event[1][1].startswith("Загружен")
+            for event in events
+        ))
+        self.assertFalse((self.root / "mods" / "foo").exists())
+
+    def test_bootstrap_safely_extracts_official_zip_before_running_exe(self):
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w") as zipped:
+            zipped.writestr("steamcmd.exe", b"windows executable placeholder")
+            zipped.writestr("steam.dll", b"library")
+
+        class Response:
+            status = 200
+            headers = {}
+
+            def __init__(self, payload):
+                self.payload = io.BytesIO(payload)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, size=-1):
+                return self.payload.read(size)
+
+        with mock.patch("main.APP_DATA", self.root), \
+             mock.patch("main.STEAMCMD_URL", "https://example.invalid/steamcmd.zip"), \
+             mock.patch("main.urllib.request.urlopen", return_value=Response(bundle.getvalue())), \
+             mock.patch("main.subprocess.run", return_value=SimpleNamespace(
+                 returncode=0, stdout="bootstrap complete", stderr=""
+             )) as run:
+            exe = self.app.ensure_steamcmd()
+
+        self.assertTrue(exe.is_file())
+        self.assertEqual((self.app.steamcmd_dir / "steam.dll").read_bytes(), b"library")
+        self.assertEqual(run.call_args.args[0][-1], "+quit")
+
+    def test_unsafe_or_invalid_bootstrap_zip_is_rejected_without_exe(self):
+        class Response:
+            status = 200
+            headers = {}
+
+            def __init__(self):
+                self.payload = io.BytesIO(b"not a zip")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, size=-1):
+                return self.payload.read(size)
+
+        with mock.patch("main.APP_DATA", self.root), \
+             mock.patch("main.STEAMCMD_URL", "https://example.invalid/steamcmd.zip"), \
+             mock.patch("main.urllib.request.urlopen", return_value=Response()), \
+             mock.patch("main.subprocess.run") as run:
+            with self.assertRaisesRegex(RuntimeError, "Не удалось безопасно подготовить"):
+                self.app.ensure_steamcmd()
+
+        run.assert_not_called()
+        self.assertFalse((self.app.steamcmd_dir / "steamcmd.exe").exists())
+        self.assertFalse((self.app.steamcmd_dir / "steamcmd.zip").exists())
+
+    def test_install_error_does_not_mark_cached_item_installed(self):
+        self.cache_mod("123456", "Foo", "foo")
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]), \
+             mock.patch.object(self.app, "ensure_steamcmd") as ensure, \
+             mock.patch("main.install_mod_safely", side_effect=OSError("install failed")):
+            self.app.worker(
+                [{"workshop_id": "123456"}], "42.23", str(self.root / "mods")
+            )
+
+        ensure.assert_not_called()
+        events = self.queued_events()
+        self.assertTrue(any(event[0] == "error" for event in events))
+        self.assertFalse(any(
+            event[0] == "item_status" and event[1][1].startswith("Загружен")
+            for event in events
+        ))
+
+    def test_required_item_cycle_is_scanned_once_and_deduplicated(self):
+        self.cache_mod("111111", "Root", "root_mod")
+        self.cache_mod("222222", "Required", "required_mod")
+        calls = []
+
+        def required_items(workshop_id):
+            calls.append(workshop_id)
+            if workshop_id == "111111":
+                return ["222222", "222222"]
+            return ["111111"]
+
+        with mock.patch("main.scrape_required_workshop_ids", side_effect=required_items), \
+             mock.patch.object(self.app, "ensure_steamcmd") as ensure:
+            self.app.worker([{"workshop_id": "111111"}], "42.23", str(self.root / "mods"))
+
+        ensure.assert_not_called()
+        self.assertEqual(calls, ["111111", "222222"])
+        events = self.queued_events()
+        dependency_events = [event for event in events if event[0] == "dependency"]
+        self.assertEqual(len(dependency_events), 1)
+        self.assertEqual(dependency_events[0][1][0], "222222")
+        installed_ids = [
+            event[1][0] for event in events
+            if event[0] == "item_status" and event[1][1].startswith("Загружен")
+        ]
+        self.assertEqual(set(installed_ids), {"111111", "222222"})
+
+    def test_required_items_network_error_is_emitted_as_warning(self):
+        self.cache_mod("111111", "Root", "root_mod")
+        with mock.patch("main.scrape_required_workshop_ids", side_effect=OSError("offline")), \
+             mock.patch.object(self.app, "ensure_steamcmd") as ensure:
+            self.app.worker([{"workshop_id": "111111"}], "42.23", str(self.root / "mods"))
+
+        ensure.assert_not_called()
+        events = self.queued_events()
+        self.assertTrue(any(
+            event[0] == "warning" and "offline" in event[1][1]
+            for event in events
+        ))
+
+    def test_unresolved_internal_mod_id_emits_distinct_warning_event(self):
+        self.cache_mod("111111", "Root", "root_mod", require="missing_internal_mod")
+        with mock.patch("main.scrape_required_workshop_ids", return_value=[]):
+            self.app.worker(
+                [{"workshop_id": "111111"}], "42.23", str(self.root / "mods")
+            )
+
+        events = self.queued_events()
+        warnings = [event for event in events if event[0] == "dependency_note"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0][1][0:3], ("111111", "missing_internal_mod", "require"))
+        self.assertIn("не выполняется", warnings[0][1][3])
+
+
+if __name__ == "__main__":
+    unittest.main()
