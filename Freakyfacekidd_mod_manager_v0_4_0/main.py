@@ -1,23 +1,55 @@
 import json
+import logging
 import os
 import queue
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
+import time
 import urllib.request
-import zipfile
-import hashlib
+import uuid
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
+from mod_manager_core import (
+    build_collection_payload,
+    decode_collection_payload,
+    dedupe_workshop_ids,
+    discover_mod_records,
+    hash_tree,
+    import_collection_into_state,
+    install_mod_safely,
+    library_item_sources,
+    parse_required_workshop_ids,
+    safe_extract_zip,
+    store_library_item,
+    unique_mod_folder_names,
+)
 
 APP_ID = "108600"
-APP_NAME = "FreakyFacekidd Mod Manager"
+APP_NAME = "Pz Downloads"
 VERSION = "0.4.0"
 STEAMCMD_URL = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip"
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FreakyFacekiddModManager"
 STATE_FILE = APP_DATA / "manager_state.json"
+LOGGER = logging.getLogger("pz_downloads")
+LOGGER.addHandler(logging.NullHandler())
+
+
+def configure_logging():
+    try:
+        APP_DATA.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(
+            filename=str(APP_DATA / "pz_downloads.log"),
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            encoding="utf-8",
+        )
+    except OSError:
+        logging.basicConfig(level=logging.INFO)
+        LOGGER.exception("Could not create the application log file")
 
 
 def parse_workshop_id(value):
@@ -30,81 +62,18 @@ def parse_workshop_id(value):
     raise ValueError("Вставь ссылку Steam Workshop или числовой Workshop ID.")
 
 
-def read_mod_info(folder):
-    data = {}
-    info = folder / "mod.info"
-    try:
-        for line in info.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
-            line = line.strip()
-            if "=" in line and not line.startswith("#"):
-                key, value = line.split("=", 1)
-                data[key.strip().lower()] = value.strip()
-    except OSError:
-        pass
-    return data
-
-
-def version_tuple(value):
-    nums = re.findall(r"\d+", str(value or ""))
-    return tuple(int(x) for x in nums) if nums else None
-
-
-def check_compatibility(info, game_version):
-    current = version_tuple(game_version)
-    low = version_tuple(info.get("versionmin"))
-    high = version_tuple(info.get("versionmax"))
-    if not current or (not low and not high):
-        return "Неизвестно"
-    if low and current < low:
-        return f"Несовместим: требуется от {info.get('versionmin')}"
-    if high and current > high:
-        return f"Несовместим: максимум {info.get('versionmax')}"
-    return "Совместим по метаданным"
-
-
-def find_mod_roots(download_root):
-    # A Project Zomboid mod root is the directory containing mod.info.
-    if not download_root.exists():
-        return []
-    return sorted({p.parent for p in download_root.rglob("mod.info")}, key=lambda p: len(p.parts))
-
-
 def scrape_required_workshop_ids(workshop_id):
     url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "PzDownloads/0.4.0 (+public Workshop dependency lookup)"}
+    )
     with urllib.request.urlopen(req, timeout=25) as response:
+        if response.status != 200:
+            raise RuntimeError(f"Steam Workshop вернул HTTP {response.status}.")
         html = response.read().decode("utf-8", errors="ignore")
-    chunks = []
-    for marker in ("requiredItemsContainer", "Required Items", "requiredItems"):
-        pos = html.find(marker)
-        if pos >= 0:
-            chunks.append(html[max(0, pos - 1200):pos + 14000])
-    found = set()
-    for chunk in chunks:
-        for wid in re.findall(r"(?:sharedfiles/filedetails/\?id=|publishedfileid[\"'=:\s]+)(\d{5,})",
-                              chunk, flags=re.I):
-            if wid != str(workshop_id):
-                found.add(wid)
-    return sorted(found)
-
-
-def safe_folder_name(value):
-    value = re.sub(r'[<>:"/\\|?*]', "_", value or "")
-    value = re.sub(r"\s+", " ", value).strip(" .")
-    return (value[:90] or "PZ_Mod")
-
-
-def hash_tree(folder):
-    digest = hashlib.sha256()
-    for file in sorted(p for p in folder.rglob("*") if p.is_file()):
-        digest.update(str(file.relative_to(folder)).encode("utf-8", "ignore"))
-        try:
-            with file.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        except OSError:
-            return ""
-    return digest.hexdigest()
+    if not html.strip():
+        raise RuntimeError("Steam Workshop вернул пустую страницу.")
+    return parse_required_workshop_ids(html, workshop_id)
 
 
 class ModManager:
@@ -113,41 +82,79 @@ class ModManager:
         self.root.title(f"{APP_NAME} by FreakyFacekidd")
         self.root.geometry("1180x790")
         self.root.minsize(980, 660)
-        self.root.configure(bg="#111722")
+        self.root.configure(bg="#f5f7fa")
         self.events = queue.Queue()
         self.busy = False
         self.steamcmd_dir = APP_DATA / "steamcmd"
         self.library_dir = APP_DATA / "library"
         self.state = self.load_state()
+        if not isinstance(self.state.get("collection_metadata"), dict):
+            self.state["collection_metadata"] = {}
         self.current_collection = self.state.get("active_collection", "Новая коллекция")
         if self.current_collection not in self.state["collections"]:
             self.state["collections"][self.current_collection] = []
         self.game_version = tk.StringVar(value=self.state.get("game_version", "42.23"))
         self.destination = tk.StringVar(value=self.state.get("destination", str(Path.home() / "Zomboid" / "mods")))
+        self.game_directory = tk.StringVar(value=self.state.get("game_directory", ""))
         self.url = tk.StringVar()
         self.status = tk.StringVar(value="Готово. Создай коллекцию или добавь Workshop ID.")
+        self.page_title = tk.StringVar(value="Главная")
+        self.active_page = "Главная"
+        self.nav_buttons = {}
         self._style()
         self._build()
         self.refresh_collections()
         self.refresh_mods()
+        self.refresh_library()
         self.root.after(120, self.poll_events)
 
     def load_state(self):
         APP_DATA.mkdir(parents=True, exist_ok=True)
+        default = {
+            "collections": {"Новая коллекция": []},
+            "active_collection": "Новая коллекция",
+            "game_version": "42.23",
+            "destination": str(Path.home() / "Zomboid" / "mods"),
+            "game_directory": "",
+        }
+        if not STATE_FILE.exists():
+            return default
         try:
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data.get("collections"), dict):
-                return data
-        except Exception:
-            pass
-        return {"collections": {"Новая коллекция": []}, "active_collection": "Новая коллекция",
-                "game_version": "42.23", "destination": str(Path.home() / "Zomboid" / "mods")}
+            collections = data.get("collections") if isinstance(data, dict) else None
+            if not isinstance(collections, dict) or not collections:
+                raise ValueError("В файле состояния отсутствуют коллекции.")
+            for name, mods in collections.items():
+                if not isinstance(name, str) or not isinstance(mods, list):
+                    raise ValueError("Структура коллекций в файле состояния повреждена.")
+                for mod in mods:
+                    if (
+                        not isinstance(mod, dict)
+                        or not str(mod.get("workshop_id", "")).strip().isdigit()
+                    ):
+                        raise ValueError("Запись Workshop ID в файле состояния повреждена.")
+            return data
+        except Exception as exc:
+            LOGGER.exception("Could not load application state from %s", STATE_FILE)
+            raise RuntimeError(
+                f"Не удалось прочитать файл состояния. Исходный файл сохранён: {STATE_FILE}. "
+                "Исправь или скопируй его перед повторным запуском."
+            ) from exc
 
     def save_state(self):
         self.state["active_collection"] = self.current_collection
         self.state["game_version"] = self.game_version.get()
         self.state["destination"] = self.destination.get()
-        STATE_FILE.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.state["game_directory"] = self.game_directory.get()
+        temp_path = STATE_FILE.with_name(f".{STATE_FILE.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temp_path.open("w", encoding="utf-8", newline="\n") as stream:
+                json.dump(self.state, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, STATE_FILE)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     @property
     def mods(self):
@@ -159,100 +166,312 @@ class ModManager:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Treeview", background="#1c2635", fieldbackground="#1c2635",
-                        foreground="#eaf0f8", rowheight=34, borderwidth=0, font=("Segoe UI", 9))
-        style.configure("Treeview.Heading", background="#29384c", foreground="#dce8f7",
-                        font=("Segoe UI", 9, "bold"), relief="flat")
-        style.map("Treeview", background=[("selected", "#245d91")],
-                  foreground=[("selected", "#ffffff")])
-        style.configure("TCombobox", fieldbackground="#202d3f", background="#202d3f",
-                        foreground="#ffffff", arrowcolor="#ffffff")
-        style.configure("Horizontal.TProgressbar", troughcolor="#202d3f",
-                        background="#2699ee", bordercolor="#202d3f")
+        style.configure(
+            "Treeview", background="#ffffff", fieldbackground="#ffffff",
+            foreground="#263449", rowheight=34, borderwidth=0,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Treeview.Heading", background="#f2f5f8", foreground="#637187",
+            font=("Segoe UI", 9, "bold"), relief="flat", padding=(9, 9),
+        )
+        style.map(
+            "Treeview", background=[("selected", "#dcecff")],
+            foreground=[("selected", "#173b66")],
+        )
+        style.configure(
+            "TCombobox", fieldbackground="#ffffff", background="#ffffff",
+            foreground="#263449", arrowcolor="#64748b", padding=7,
+        )
+        style.configure(
+            "Horizontal.TProgressbar", troughcolor="#e8edf3",
+            background="#397bd1", bordercolor="#e8edf3",
+        )
 
-    def label(self, parent, text, size=10, color="#aebbd0", bold=False):
-        return tk.Label(parent, text=text, bg=parent.cget("bg"), fg=color,
-                        font=("Segoe UI", size, "bold" if bold else "normal"))
+    def label(self, parent, text="", size=10, color="#526176", bold=False, **kwargs):
+        return tk.Label(
+            parent, text=text, bg=kwargs.pop("bg", parent.cget("bg")), fg=color,
+            font=("Segoe UI", size, "bold" if bold else "normal"), **kwargs,
+        )
 
-    def button(self, parent, text, command, primary=False):
-        bg = "#167bd0" if primary else "#2b3a4e"
-        return tk.Button(parent, text=text, command=command, bg=bg, fg="white",
-                         activebackground="#278fe4", activeforeground="white",
-                         relief="flat", bd=0, padx=13, pady=9,
-                         font=("Segoe UI", 9, "bold"), cursor="hand2")
+    def button(self, parent, text, command, primary=False, **kwargs):
+        bg = "#397bd1" if primary else "#ffffff"
+        fg = "#ffffff" if primary else "#314158"
+        hover = "#2f6fc1" if primary else "#f1f5f9"
+        btn = tk.Button(
+            parent, text=text, command=command, bg=bg, fg=fg,
+            activebackground=hover, activeforeground=fg,
+            relief="flat", bd=0, padx=13, pady=9,
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+            highlightthickness=1, highlightbackground="#dce3eb",
+            highlightcolor="#9bbce6", **kwargs,
+        )
+        btn.bind("<Enter>", lambda _event: btn.configure(bg=hover))
+        btn.bind("<Leave>", lambda _event: btn.configure(bg=bg))
+        return btn
+
+    def card(self, parent, padding=18):
+        border = tk.Frame(parent, bg="#e5eaf0", padx=1, pady=1)
+        inner = tk.Frame(border, bg="#ffffff", padx=padding, pady=padding)
+        inner.pack(fill="both", expand=True)
+        return border, inner
+
+    def section_title(self, parent, title, subtitle=None):
+        self.label(parent, title, 16, "#1e2c40", True).pack(anchor="w")
+        if subtitle:
+            self.label(parent, subtitle, 9, "#718096").pack(anchor="w", pady=(5, 0))
+
+    def input_entry(self, parent, variable, width=None):
+        return tk.Entry(
+            parent, textvariable=variable, width=width, bg="#ffffff", fg="#27364b",
+            insertbackground="#27364b", relief="flat", bd=0,
+            highlightthickness=1, highlightbackground="#dce3eb",
+            highlightcolor="#80a8df", font=("Segoe UI", 10),
+        )
+
+    def _build_tree(self, parent):
+        columns = ("workshop", "modid", "title", "compat", "status")
+        tree = ttk.Treeview(parent, columns=columns, show="headings", selectmode="extended")
+        headers = [
+            ("workshop", "WORKSHOP ID", 120), ("modid", "MOD ID", 150),
+            ("title", "НАЗВАНИЕ", 240), ("compat", "ВЕРСИЯ", 165),
+            ("status", "СОСТОЯНИЕ", 200),
+        ]
+        for column, title, width in headers:
+            tree.heading(column, text=title)
+            tree.column(column, width=width, minwidth=95, anchor="w", stretch=True)
+        tree.pack(fill="both", expand=True, pady=(13, 0))
+        return tree
 
     def _build(self):
-        header = tk.Frame(self.root, bg="#0b111b", padx=24, pady=18)
+        shell = tk.Frame(self.root, bg="#f5f7fa")
+        shell.pack(fill="both", expand=True)
+
+        sidebar = tk.Frame(shell, bg="#ffffff", width=218, padx=16, pady=19)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        self.label(sidebar, "Pz Downloads", 17, "#203149", True).pack(anchor="w", padx=5)
+        self.label(sidebar, "by FreakyFacekidd", 9, "#8290a2").pack(anchor="w", padx=5, pady=(3, 22))
+        separator = tk.Frame(sidebar, bg="#edf0f4", height=1)
+        separator.pack(fill="x", pady=(0, 15))
+
+        for title in ("Главная", "Коллекции", "Библиотека", "Настройки"):
+            nav = tk.Button(
+                sidebar, text=title, command=lambda page=title: self.show_page(page),
+                anchor="w", padx=13, pady=11, bg="#ffffff", fg="#536278",
+                activebackground="#eff5fc", activeforeground="#2f6fc1",
+                relief="flat", bd=0, font=("Segoe UI", 10), cursor="hand2",
+            )
+            nav.pack(fill="x", pady=2)
+            self.nav_buttons[title] = nav
+
+        self.label(sidebar, f"Версия {VERSION}", 8, "#9aa5b3").pack(
+            side="bottom", anchor="w", padx=5, pady=(0, 2)
+        )
+        main = tk.Frame(shell, bg="#f5f7fa")
+        main.pack(side="left", fill="both", expand=True)
+
+        header = tk.Frame(main, bg="#f5f7fa", padx=27, pady=20)
         header.pack(fill="x")
-        tk.Label(header, text="FREAKYFACEKIDD", bg="#0b111b", fg="#f4f8ff",
-                 font=("Segoe UI", 21, "bold")).pack(anchor="w")
-        tk.Label(header, text="MOD MANAGER   •   PROJECT ZOMBOID",
-                 bg="#0b111b", fg="#42aaff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        tk.Label(header, text="Коллекции · Workshop · зависимости · проверка версий",
-                 bg="#0b111b", fg="#91a2b9", font=("Segoe UI", 9)).pack(anchor="w", pady=(5, 0))
+        self.label(header, textvariable=self.page_title, size=20, color="#1e2c40", bold=True).pack(anchor="w")
+        self.label(header, "Управление модами Project Zomboid", 9, "#758398").pack(anchor="w", pady=(4, 0))
 
-        body = tk.Frame(self.root, bg="#111722", padx=18, pady=16)
-        body.pack(fill="both", expand=True)
+        self.page_host = tk.Frame(main, bg="#f5f7fa", padx=27)
+        self.page_host.pack(fill="both", expand=True)
+        self.pages = {}
+        self._build_home_page()
+        self._build_collections_page()
+        self._build_library_page()
+        self._build_settings_page()
 
-        top = tk.Frame(body, bg="#1a2534", padx=14, pady=12)
-        top.pack(fill="x")
-        self.label(top, "КОЛЛЕКЦИЯ", 9, "#43aaff", True).grid(row=0, column=0, sticky="w")
-        self.collection_combo = ttk.Combobox(top, state="readonly", width=28)
-        self.collection_combo.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        footer = tk.Frame(main, bg="#f5f7fa", padx=27, pady=11)
+        footer.pack(fill="x")
+        self.footer_status = tk.Label(
+            footer, textvariable=self.status, bg="#f5f7fa", fg="#69788d",
+            font=("Segoe UI", 9), anchor="w",
+        )
+        self.footer_status.pack(fill="x")
+        self.show_page("Главная")
+
+    def _new_page(self, title):
+        page = tk.Frame(self.page_host, bg="#f5f7fa")
+        page.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.pages[title] = page
+        return page
+
+    def _build_home_page(self):
+        page = self._new_page("Главная")
+        hero_border, hero = self.card(page, 22)
+        hero_border.pack(fill="x", pady=(0, 15))
+        self.label(hero, "Активная коллекция", 10, "#718096", True).pack(anchor="w")
+        self.home_collection = self.label(hero, "", 22, "#203149", True)
+        self.home_collection.pack(anchor="w", pady=(5, 5))
+        self.home_collection_summary = self.label(hero, "", 10, "#6c7b8e")
+        self.home_collection_summary.pack(anchor="w")
+        actions = tk.Frame(hero, bg="#ffffff")
+        actions.pack(anchor="w", pady=(18, 0))
+        self.button(actions, "Открыть коллекции", lambda: self.show_page("Коллекции"), True).pack(side="left")
+        self.home_download_button = self.button(actions, "Скачать коллекцию", self.download)
+        self.home_download_button.pack(side="left", padx=(9, 0))
+
+        cards = tk.Frame(page, bg="#f5f7fa")
+        cards.pack(fill="x")
+        self.home_stats = {}
+        for key, title in (
+            ("mods", "Модов в коллекции"),
+            ("library", "Проверено в библиотеке"),
+            ("warnings", "Предупреждения"),
+        ):
+            border, inner = self.card(cards, 16)
+            border.pack(side="left", fill="both", expand=True, padx=(0, 12))
+            self.label(inner, title, 9, "#718096").pack(anchor="w")
+            value = self.label(inner, "0", 22, "#203149", True)
+            value.pack(anchor="w", pady=(7, 0))
+            self.home_stats[key] = value
+
+        status_border, status_card = self.card(page, 18)
+        status_border.pack(fill="x", pady=(15, 0))
+        self.label(status_card, "Статус загрузок", 11, "#203149", True).pack(anchor="w")
+        self.home_status = self.label(status_card, "", 9, "#6c7b8e", wraplength=680, justify="left")
+        self.home_status.pack(anchor="w", pady=(8, 0))
+        quick_border, quick = self.card(page, 18)
+        quick_border.pack(fill="x", pady=(15, 0))
+        self.label(quick, "Быстрые действия", 11, "#203149", True).pack(anchor="w")
+        row = tk.Frame(quick, bg="#ffffff")
+        row.pack(anchor="w", pady=(11, 0))
+        self.button(row, "Добавить Workshop ID", lambda: self.show_page("Коллекции")).pack(side="left")
+        self.button(row, "Открыть библиотеку", lambda: self.show_page("Библиотека")).pack(side="left", padx=(8, 0))
+
+    def _build_collections_page(self):
+        page = self._new_page("Коллекции")
+        collection_border, collection = self.card(page, 16)
+        collection_border.pack(fill="x", pady=(0, 13))
+        self.label(collection, "Коллекция", 10, "#718096", True).pack(anchor="w")
+        collection_row = tk.Frame(collection, bg="#ffffff")
+        collection_row.pack(fill="x", pady=(8, 0))
+        self.collection_combo = ttk.Combobox(collection_row, state="readonly", width=24)
+        self.collection_combo.pack(side="left")
         self.collection_combo.bind("<<ComboboxSelected>>", self.on_collection_change)
-        self.button(top, "＋ Создать", self.create_collection, True).grid(row=1, column=1, padx=7)
-        self.button(top, "Переименовать", self.rename_collection).grid(row=1, column=2, padx=4)
-        self.button(top, "Удалить", self.delete_collection).grid(row=1, column=3, padx=4)
-        self.label(top, "Версия игры", 9).grid(row=0, column=4, sticky="w", padx=(24, 0))
-        self.version_combo = ttk.Combobox(top, textvariable=self.game_version, width=12,
-                                          values=["42.23", "42.22", "42.21", "42.20", "42.x", "41.x"])
-        self.version_combo.grid(row=1, column=4, sticky="w", padx=(24, 0), pady=(6, 0))
-        top.columnconfigure(5, weight=1)
+        self.button(collection_row, "Создать", self.create_collection, True).pack(side="left", padx=(8, 0))
+        self.button(collection_row, "Переименовать", self.rename_collection).pack(side="left", padx=(7, 0))
+        self.button(collection_row, "Удалить", self.delete_collection).pack(side="left", padx=(7, 0))
 
-        settings = tk.Frame(body, bg="#1a2534", padx=14, pady=12)
-        settings.pack(fill="x", pady=(12, 0))
-        self.label(settings, "ПАПКА УСТАНОВКИ МОДОВ", 9, "#43aaff", True).pack(anchor="w")
-        destrow = tk.Frame(settings, bg="#1a2534")
-        destrow.pack(fill="x", pady=(7, 0))
-        tk.Entry(destrow, textvariable=self.destination, bg="#101722", fg="#eef4fc",
-                 insertbackground="white", relief="flat", font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, ipady=8)
-        self.button(destrow, "Обзор…", self.browse).pack(side="left", padx=(8, 0))
-
-        add = tk.Frame(body, bg="#1a2534", padx=14, pady=12)
-        add.pack(fill="x", pady=(12, 0))
-        self.label(add, "ДОБАВИТЬ WORKSHOP-МОД", 9, "#43aaff", True).pack(anchor="w")
-        row = tk.Frame(add, bg="#1a2534")
-        row.pack(fill="x", pady=(7, 0))
-        tk.Entry(row, textvariable=self.url, bg="#101722", fg="#eef4fc",
-                 insertbackground="white", relief="flat", font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, ipady=8)
+        add_border, add = self.card(page, 16)
+        add_border.pack(fill="x", pady=(0, 13))
+        self.label(add, "Добавить Workshop-мод", 10, "#718096", True).pack(anchor="w")
+        row = tk.Frame(add, bg="#ffffff")
+        row.pack(fill="x", pady=(8, 0))
+        self.input_entry(row, self.url).pack(side="left", fill="x", expand=True, ipady=8)
         self.button(row, "Добавить", self.add_mod, True).pack(side="left", padx=(8, 0))
-        self.download_button = self.button(row, "⬇ Скачать коллекцию", self.download, True)
+        self.download_button = self.button(row, "Скачать коллекцию", self.download)
         self.download_button.pack(side="left", padx=(8, 0))
         self.button(row, "Импорт", self.import_collection).pack(side="left", padx=(8, 0))
         self.button(row, "Экспорт", self.export_collection).pack(side="left", padx=(8, 0))
 
-        panel = tk.Frame(body, bg="#1a2534", padx=14, pady=12)
-        panel.pack(fill="both", expand=True, pady=(12, 0))
-        bar = tk.Frame(panel, bg="#1a2534")
+        list_border, panel = self.card(page, 16)
+        list_border.pack(fill="both", expand=True)
+        bar = tk.Frame(panel, bg="#ffffff")
         bar.pack(fill="x")
-        self.label(bar, "МОДЫ В КОЛЛЕКЦИИ", 9, "#43aaff", True).pack(side="left")
+        self.label(bar, "Моды в коллекции", 11, "#203149", True).pack(side="left")
         self.button(bar, "Убрать выбранное", self.remove_selected).pack(side="right")
-        columns = ("workshop", "modid", "title", "compat", "status")
-        self.tree = ttk.Treeview(panel, columns=columns, show="headings", selectmode="extended")
-        headers = [("workshop", "WORKSHOP ID", 125), ("modid", "MOD ID", 170),
-                   ("title", "НАЗВАНИЕ", 300), ("compat", "ВЕРСИЯ", 190), ("status", "СОСТОЯНИЕ", 190)]
-        for col, title, width in headers:
-            self.tree.heading(col, text=title)
-            self.tree.column(col, width=width, anchor="w")
-        self.tree.pack(fill="both", expand=True, pady=(10, 10))
-        bottom = tk.Frame(panel, bg="#1a2534")
-        bottom.pack(fill="x")
-        tk.Label(bottom, textvariable=self.status, bg="#1a2534", fg="#c1ccda",
-                 font=("Segoe UI", 9), anchor="w").pack(fill="x")
-        self.progress = ttk.Progressbar(bottom, mode="indeterminate")
-        self.progress.pack(fill="x", pady=(8, 0))
-        tk.Label(body, text=f"v{VERSION}  •  by FreakyFacekidd", bg="#111722",
-                 fg="#64748b", font=("Segoe UI", 8)).pack(anchor="e", pady=(7, 0))
+        self.tree = self._build_tree(panel)
+        self.progress = ttk.Progressbar(panel, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(10, 0))
+
+    def _build_library_page(self):
+        page = self._new_page("Библиотека")
+        border, panel = self.card(page, 18)
+        border.pack(fill="both", expand=True)
+        top = tk.Frame(panel, bg="#ffffff")
+        top.pack(fill="x")
+        self.label(top, "Локальные копии", 12, "#203149", True).pack(side="left")
+        self.button(top, "Обновить", self.refresh_library).pack(side="right")
+        self.label(
+            panel, "Здесь показаны только локальные моды, прошедшие проверку файлов.",
+            9, "#718096",
+        ).pack(anchor="w", pady=(7, 0))
+        columns = ("workshop", "modid", "title", "path")
+        self.library_tree = ttk.Treeview(panel, columns=columns, show="headings")
+        for column, title, width in (
+            ("workshop", "WORKSHOP ID", 125), ("modid", "MOD ID", 180),
+            ("title", "НАЗВАНИЕ", 240), ("path", "ПАПКА БИБЛИОТЕКИ", 360),
+        ):
+            self.library_tree.heading(column, text=title)
+            self.library_tree.column(column, width=width, minwidth=95, anchor="w", stretch=True)
+        self.library_tree.pack(fill="both", expand=True, pady=(13, 0))
+
+    def _build_settings_page(self):
+        page = self._new_page("Настройки")
+        game_border, game = self.card(page, 20)
+        game_border.pack(fill="x", pady=(0, 14))
+        self.section_title(game, "Настройки игры", "Значение версии сверяется только с versionMin и versionMax в mod.info.")
+        self.label(game, "Версия игры", 9, "#596a80", True).pack(anchor="w", pady=(17, 6))
+        self.version_combo = ttk.Combobox(
+            game, textvariable=self.game_version, width=18,
+            values=["42.23", "42.22", "42.21", "42.20", "42.x", "41.x"],
+        )
+        self.version_combo.pack(anchor="w")
+        self.version_combo.bind("<<ComboboxSelected>>", lambda _event: self.save_state())
+        self.version_combo.bind("<FocusOut>", lambda _event: self.save_state())
+
+        install_border, install = self.card(page, 20)
+        install_border.pack(fill="x", pady=(0, 14))
+        self.section_title(install, "Папки установки", "Моды устанавливаются в выбранную папку модов; папку игры можно сохранить отдельно.")
+        self.label(install, "Папка установки модов", 9, "#596a80", True).pack(anchor="w", pady=(17, 6))
+        mods_row = tk.Frame(install, bg="#ffffff")
+        mods_row.pack(fill="x")
+        self.input_entry(mods_row, self.destination).pack(side="left", fill="x", expand=True, ipady=8)
+        self.button(mods_row, "Выбрать папку модов", self.browse).pack(side="left", padx=(8, 0))
+
+        self.label(install, "Папка игры (необязательно)", 9, "#596a80", True).pack(anchor="w", pady=(16, 6))
+        game_row = tk.Frame(install, bg="#ffffff")
+        game_row.pack(fill="x")
+        self.input_entry(game_row, self.game_directory).pack(side="left", fill="x", expand=True, ipady=8)
+        self.button(game_row, "Выбрать папку игры", self.browse_game).pack(side="left", padx=(8, 0))
+        self.button(install, "Сохранить настройки", self.save_settings, True).pack(anchor="w", pady=(17, 0))
+
+    def show_page(self, title):
+        self.active_page = title
+        self.page_title.set(title)
+        self.pages[title].tkraise()
+        for name, button in self.nav_buttons.items():
+            selected = name == title
+            button.configure(
+                bg="#eaf2fc" if selected else "#ffffff",
+                fg="#2f6fc1" if selected else "#536278",
+                font=("Segoe UI", 10, "bold" if selected else "normal"),
+            )
+        if title == "Главная":
+            self.refresh_home()
+        elif title == "Библиотека":
+            self.refresh_library()
+
+    def refresh_home(self):
+        self.home_collection.configure(text=self.current_collection)
+        self.home_collection_summary.configure(
+            text=f"{len(self.mods)} элементов в коллекции · версия игры {self.game_version.get()}"
+        )
+        cached = sum(bool(library_item_sources(self.library_dir, mod.get("workshop_id", ""))) for mod in self.mods)
+        warnings = sum(len(mod.get("warnings", [])) for mod in self.mods)
+        self.home_stats["mods"].configure(text=str(len(self.mods)))
+        self.home_stats["library"].configure(text=str(cached))
+        self.home_stats["warnings"].configure(text=str(warnings))
+        self.home_status.configure(text=self.status.get())
+
+    def refresh_library(self):
+        for iid in self.library_tree.get_children():
+            self.library_tree.delete(iid)
+        if not self.library_dir.exists():
+            return
+        for item_dir in sorted(self.library_dir.iterdir(), key=lambda path: path.name.casefold()):
+            if not item_dir.is_dir() or not item_dir.name.isdigit():
+                continue
+            for mod_folder in library_item_sources(self.library_dir, item_dir.name):
+                for record in discover_mod_records(item_dir.name, mod_folder, self.game_version.get()):
+                    iid = f"{item_dir.name}_{mod_folder.name}_{len(self.library_tree.get_children())}"
+                    self.library_tree.insert("", "end", iid=iid, values=(
+                        item_dir.name, record["mod_id"] or "—", record["title"], str(mod_folder),
+                    ))
 
     def refresh_collections(self):
         names = list(self.state["collections"])
@@ -267,9 +486,13 @@ class ModManager:
             self.tree.delete(iid)
         for mod in self.mods:
             wid = mod["workshop_id"]
+            warnings = mod.get("warnings", [])
+            status = mod.get("status", "Ожидает загрузки")
+            if warnings and status.startswith("Загружен"):
+                status = f"{status} · предупреждений: {len(warnings)}"
             self.tree.insert("", "end", iid=wid, values=(
                 wid, mod.get("mod_id") or "—", mod.get("title") or "Workshop item",
-                mod.get("compatibility") or "—", mod.get("status", "Ожидает загрузки")))
+                mod.get("compatibility") or "—", status))
 
     def on_collection_change(self, _event=None):
         self.current_collection = self.collection_combo.get()
@@ -320,10 +543,21 @@ class ModManager:
         self.status.set("Коллекция удалена. Файлы модов сохранены.")
 
     def browse(self):
-        path = filedialog.askdirectory()
+        path = filedialog.askdirectory(title="Выбери папку установки модов")
         if path:
             self.destination.set(path)
             self.save_state()
+
+    def browse_game(self):
+        path = filedialog.askdirectory(title="Выбери папку Project Zomboid")
+        if path:
+            self.game_directory.set(path)
+            self.save_state()
+
+    def save_settings(self):
+        self.save_state()
+        self.status.set("Настройки сохранены.")
+        self.refresh_home()
 
     def add_mod(self):
         try:
@@ -362,10 +596,24 @@ class ModManager:
             return
         self.busy = True
         self.download_button.configure(state="disabled")
+        self.home_download_button.configure(state="disabled")
         self.progress.start(12)
         pending = [dict(m) for m in self.mods]
-        threading.Thread(target=self.worker, args=(pending, self.game_version.get(),
-                         self.destination.get()), daemon=True).start()
+        self.download_collection = self.current_collection
+        try:
+            threading.Thread(
+                target=self.worker,
+                args=(pending, self.game_version.get(), self.destination.get()),
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            LOGGER.exception("Could not start the Workshop worker")
+            self.busy = False
+            self.progress.stop()
+            self.download_button.configure(state="normal")
+            self.home_download_button.configure(state="normal")
+            messagebox.showerror("Ошибка загрузки", str(exc))
+            self.status.set("Не удалось запустить загрузку.")
 
     def emit(self, kind, *data):
         self.events.put((kind, data))
@@ -376,31 +624,118 @@ class ModManager:
         if not exe.exists():
             self.emit("status", "Первый запуск: загружаю SteamCMD…")
             archive = self.steamcmd_dir / "steamcmd.zip"
-            urllib.request.urlretrieve(STEAMCMD_URL, archive)
-            with zipfile.ZipFile(archive) as zf:
-                zf.extractall(self.steamcmd_dir)
-            archive.unlink(missing_ok=True)
+            request = urllib.request.Request(
+                STEAMCMD_URL,
+                headers={"User-Agent": "PzDownloads/0.4.0 SteamCMD bootstrap"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"SteamCMD installer вернул HTTP {response.status}.")
+                    content_length = int(response.headers.get("Content-Length") or 0)
+                    if content_length > 64 * 1024 * 1024:
+                        raise RuntimeError("SteamCMD installer превышает лимит 64 MiB.")
+                    written = 0
+                    with archive.open("wb") as output:
+                        while True:
+                            block = response.read(1024 * 1024)
+                            if not block:
+                                break
+                            written += len(block)
+                            if written > 64 * 1024 * 1024:
+                                raise RuntimeError("SteamCMD installer превысил лимит 64 MiB.")
+                            output.write(block)
+                with tempfile.TemporaryDirectory(
+                    prefix="pz-steamcmd-extract-", dir=APP_DATA
+                ) as staging:
+                    safe_extract_zip(archive, staging)
+                    staged_exe = Path(staging) / "steamcmd.exe"
+                    if not staged_exe.is_file():
+                        raise RuntimeError("В SteamCMD ZIP отсутствует steamcmd.exe.")
+                    shutil.copytree(staging, self.steamcmd_dir, dirs_exist_ok=True)
+            except Exception as exc:
+                LOGGER.exception("SteamCMD download or safe extraction failed")
+                raise RuntimeError(f"Не удалось безопасно подготовить SteamCMD: {exc}") from exc
+            finally:
+                archive.unlink(missing_ok=True)
         if not exe.exists():
             raise RuntimeError("Не найден steamcmd.exe.")
         self.emit("status", "Проверяю обновления SteamCMD…")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            subprocess.run([str(exe), "+quit"], cwd=str(self.steamcmd_dir),
-                           capture_output=True, text=True, errors="replace",
-                           timeout=600, creationflags=flags)
+            proc = subprocess.run(
+                [str(exe), "+quit"], cwd=str(self.steamcmd_dir),
+                capture_output=True, text=True, errors="replace",
+                timeout=600, creationflags=flags,
+            )
         except subprocess.TimeoutExpired:
             raise RuntimeError("SteamCMD не завершил первоначальное обновление за 10 минут.")
+        if proc.returncode:
+            output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            raise RuntimeError(
+                "SteamCMD не смог обновиться:\n" + "\n".join(output.splitlines()[-10:])
+            )
         return exe
+
+    def download_workshop_item(self, exe, workshop_id, game_version, max_attempts=2):
+        errors = []
+        root = self.steamcmd_dir / "steamapps" / "workshop" / "content" / APP_ID / workshop_id
+        for attempt in range(1, max_attempts + 1):
+            self.emit(
+                "status",
+                f"SteamCMD: Workshop {workshop_id}, попытка {attempt}/{max_attempts}…",
+            )
+            command = [
+                str(exe), "+login", "anonymous", "+workshop_download_item",
+                APP_ID, workshop_id, "validate", "+quit",
+            ]
+            try:
+                proc = subprocess.run(
+                    command, cwd=str(self.steamcmd_dir), capture_output=True,
+                    text=True, errors="replace", timeout=1800,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                if proc.returncode != 0:
+                    errors.append(
+                        f"попытка {attempt}: код {proc.returncode}; "
+                        + "\n".join(output.splitlines()[-8:])
+                    )
+                else:
+                    if not root.is_dir():
+                        candidates = list(
+                            self.steamcmd_dir.glob(
+                                f"**/workshop/content/{APP_ID}/{workshop_id}"
+                            )
+                        )
+                        root = next((candidate for candidate in candidates if candidate.is_dir()), root)
+                    records = discover_mod_records(workshop_id, root, game_version) if root.is_dir() else []
+                    if records and all(hash_tree(record["source"]) for record in records):
+                        return root, records
+                    errors.append(
+                        f"попытка {attempt}: SteamCMD завершился без проверяемых mod.info и файлов"
+                    )
+            except subprocess.TimeoutExpired:
+                errors.append(f"попытка {attempt}: превышен лимит ожидания 30 минут")
+            except OSError as exc:
+                errors.append(f"попытка {attempt}: {exc}")
+
+            if attempt < max_attempts:
+                time.sleep(2)
+
+        raise RuntimeError(
+            f"Не удалось получить полную копию Workshop {workshop_id} за "
+            f"{max_attempts} попытки:\n" + "\n".join(errors)
+        )
 
     def worker(self, initial, game_version, destination):
         try:
             self.library_dir.mkdir(parents=True, exist_ok=True)
-            exe = self.ensure_steamcmd()
-            by_wid = {m["workshop_id"]: m for m in initial}
-            queue_ids = list(by_wid)
+            by_wid = {str(m["workshop_id"]): m for m in initial}
+            queue_ids = dedupe_workshop_ids(by_wid)
             scanned = set()
 
-            # Discover Workshop Required Items recursively.
+            # Required Items are Workshop IDs and are discovered recursively.
             index = 0
             while index < len(queue_ids):
                 wid = queue_ids[index]
@@ -414,46 +749,73 @@ class ModManager:
                         if dep not in by_wid:
                             by_wid[dep] = {"workshop_id": dep, "mod_id": "",
                                            "title": "Зависимость Workshop",
-                                           "status": "Автоматическая зависимость",
+                                           "status": "Автодобавлена · ожидает проверки",
                                            "compatibility": "", "auto_added": True}
                             queue_ids.append(dep)
                             self.emit("dependency", dep)
                 except Exception as exc:
-                    self.emit("status", f"Не удалось прочитать Required Items для {wid}: {exc}")
+                    self.emit(
+                        "warning", wid,
+                        f"Required Items Workshop не прочитаны: {exc}",
+                    )
 
-            # Download all Workshop items first; this lets us build a Mod ID index
-            # before installing anything and honoring mod.info dependency order.
+            # Reuse a complete verified local copy before asking SteamCMD to download.
             entries = []
+            missing_downloads = []
             for pos, wid in enumerate(queue_ids, 1):
-                self.emit("status", f"Загрузка {pos}/{len(queue_ids)}: Workshop {wid}…")
-                self.emit("item_status", wid, "Загрузка через SteamCMD…")
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                cmd = [str(exe), "+login", "anonymous",
-                       "+workshop_download_item", APP_ID, wid, "validate", "+quit"]
-                proc = subprocess.run(cmd, cwd=str(self.steamcmd_dir), capture_output=True,
-                                      text=True, errors="replace", timeout=1800, creationflags=flags)
-                output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-                root = self.steamcmd_dir / "steamapps" / "workshop" / "content" / APP_ID / wid
-                if not root.exists():
-                    candidates = list(self.steamcmd_dir.glob(f"**/workshop/content/{APP_ID}/{wid}"))
-                    if candidates:
-                        root = candidates[0]
-                if proc.returncode != 0 or not root.exists():
-                    tail = "\n".join(output.splitlines()[-12:])
-                    raise RuntimeError(f"SteamCMD не смог скачать {wid} (код {proc.returncode}).\n{tail}")
-                roots = find_mod_roots(root)
-                if not roots:
-                    raise RuntimeError(f"Workshop {wid} скачан, но mod.info не найден.")
-                for modroot in roots:
-                    info = read_mod_info(modroot)
-                    modid = info.get("id", "").strip()
-                    title = info.get("name", modid or modroot.name).strip()
-                    compat = check_compatibility(info, game_version)
-                    entries.append({"workshop_id": wid, "source": modroot, "info": info,
-                                    "mod_id": modid, "title": title, "compat": compat})
-                    self.emit("item_meta", wid, modid, title, compat)
+                cached = library_item_sources(self.library_dir, wid)
+                if not cached:
+                    missing_downloads.append(wid)
+                    continue
+                self.emit("status", f"Использую проверенную библиотеку: {pos}/{len(queue_ids)} · {wid}")
+                self.emit("item_status", wid, "Проверяется библиотека…")
+                for cached_folder in cached:
+                    cached_records = discover_mod_records(wid, cached_folder, game_version)
+                    if not cached_records:
+                        missing_downloads.append(wid)
+                        entries = [entry for entry in entries if entry["workshop_id"] != wid]
+                        break
+                    for record in cached_records:
+                        record["library_source"] = record["source"]
+                        record["folder_name"] = cached_folder.name
+                        record["from_library"] = True
+                        entries.append(record)
 
-            # Index all downloaded mods by their internal Project Zomboid Mod ID.
+            # Download only items whose full library copy is missing or corrupt.
+            exe = self.ensure_steamcmd() if missing_downloads else None
+            for pos, wid in enumerate(dict.fromkeys(missing_downloads), 1):
+                self.emit("status", f"Загрузка {pos}/{len(missing_downloads)}: Workshop {wid}…")
+                self.emit("item_status", wid, "Загрузка через SteamCMD…")
+                root, downloaded_records = self.download_workshop_item(
+                    exe, wid, game_version
+                )
+                if not downloaded_records:
+                    raise RuntimeError(f"Workshop {wid} скачан, но mod.info не найден.")
+                downloaded_records = unique_mod_folder_names(downloaded_records, wid)
+                library_sources = store_library_item(self.library_dir, wid, downloaded_records)
+                by_folder = {path.name: path for path in library_sources}
+                for record in downloaded_records:
+                    record["library_source"] = by_folder[record["folder_name"]]
+                    record["from_library"] = False
+                    entries.append(record)
+
+            if not entries:
+                raise RuntimeError("Не удалось найти ни одного проверенного мода для установки.")
+
+            # The visible item summary supports Workshop items containing several mods.
+            for wid in queue_ids:
+                item_entries = [entry for entry in entries if entry["workshop_id"] == wid]
+                if not item_entries:
+                    raise RuntimeError(f"Workshop {wid} не содержит проверенных модов.")
+                modids = list(dict.fromkeys(entry["mod_id"] for entry in item_entries if entry["mod_id"]))
+                titles = list(dict.fromkeys(entry["title"] for entry in item_entries))
+                compats = list(dict.fromkeys(entry["compat"] for entry in item_entries))
+                self.emit(
+                    "item_meta", wid, ", ".join(modids),
+                    " · ".join(titles), " · ".join(compats),
+                )
+
+            # These are internal PZ Mod IDs only; they are not converted to Workshop IDs.
             by_modid = {}
             for entry in entries:
                 if entry["mod_id"]:
@@ -465,25 +827,25 @@ class ModManager:
             missing = []
             for entry in entries:
                 info = entry["info"]
-                required_tokens = []
                 for key in ("require", "loadmodafter"):
                     raw = info.get(key, "")
                     raw = raw.replace("\\", " ").replace("/", " ")
                     tokens = [x.strip() for x in re.split(r"[,;\s]+", raw) if x.strip()]
-                    for token in tokens:
-                        if token.lower() not in [x.lower() for x in required_tokens]:
-                            required_tokens.append(token)
-                for token in required_tokens:
-                    dependency = by_modid.get(token.lower())
-                    if not dependency:
-                        missing.append((entry["workshop_id"], token))
-                        continue
-                    if dependency is entry:
-                        continue
-                    a, b = id(dependency), id(entry)
-                    if b not in edges[a]:
-                        edges[a].add(b)
-                        indegree[b] += 1
+                    for token in dict.fromkeys(token.casefold() for token in tokens):
+                        dependency = by_modid.get(token)
+                        if not dependency:
+                            reason = (
+                                "этот internal Mod ID не найден среди загруженных модов; "
+                                "автоматическое преобразование в Workshop ID не выполняется"
+                            )
+                            missing.append((entry["workshop_id"], token, key, reason))
+                            continue
+                        if dependency is entry:
+                            continue
+                        a, b = id(dependency), id(entry)
+                        if b not in edges[a]:
+                            edges[a].add(b)
+                            indegree[b] += 1
 
             # Topological order; if a cycle exists, keep remaining entries stable and warn.
             ready = [entry for entry in entries if indegree[id(entry)] == 0]
@@ -498,46 +860,49 @@ class ModManager:
                         ready.append(nxt)
             if len(ordered) != len(entries):
                 ordered.extend(e for e in entries if e not in ordered)
-                self.emit("status", "Предупреждение: в зависимостях обнаружен цикл; остаток установлен в исходном порядке.")
+                self.emit("warning", "", "В зависимостях обнаружен цикл; часть модов установлена в исходном порядке.")
 
-            # Install dependency-first, naming folders from Mod ID / mod.info name.
+            # Install only verified library copies, preserving destination conflicts.
             dest = Path(destination).expanduser()
             dest.mkdir(parents=True, exist_ok=True)
+            installed_by_wid = {}
             for entry in ordered:
-                wid, modroot = entry["workshop_id"], entry["source"]
-                info, modid, title, compat = entry["info"], entry["mod_id"], entry["title"], entry["compat"]
-                folder_name = safe_folder_name(modid or title)
-                lib_item = self.library_dir / wid / folder_name
-                lib_item.parent.mkdir(parents=True, exist_ok=True)
-                digest = hash_tree(modroot)
-                marker = lib_item / ".ffmm_hash"
-                if not lib_item.exists() or not marker.exists() or marker.read_text(errors="ignore") != digest:
-                    if lib_item.exists():
-                        shutil.rmtree(lib_item)
-                    shutil.copytree(modroot, lib_item)
-                    (lib_item / ".ffmm_hash").write_text(digest, encoding="utf-8")
-                target = dest / folder_name
-                if target.exists():
-                    old_info = read_mod_info(target)
-                    if old_info.get("id", "").lower() != modid.lower():
-                        target = dest / safe_folder_name(f"{folder_name}_{wid}")
-                if target.exists():
-                    if hash_tree(target) != digest:
-                        shutil.rmtree(target)
-                        shutil.copytree(lib_item, target, ignore=shutil.ignore_patterns(".ffmm_hash"))
-                else:
-                    shutil.copytree(lib_item, target, ignore=shutil.ignore_patterns(".ffmm_hash"))
-                self.emit("item_status", wid, "Загружен • установлен")
+                wid = entry["workshop_id"]
+                self.emit("status", f"Устанавливаю проверенный мод: {entry['title']}…")
+                install_mod_safely(
+                    entry["library_source"], dest, entry["folder_name"],
+                    wid, entry["mod_id"],
+                )
+                installed_by_wid[wid] = installed_by_wid.get(wid, 0) + 1
 
-            for wid, token in missing:
-                self.emit("dependency_note", wid, token, "require/loadModAfter")
-            self.emit("status", f"Готово: установлено модов: {len(ordered)}. Порядок зависимостей учтён там, где Mod ID найден.")
+            for wid, installed_count in installed_by_wid.items():
+                self.emit("item_status", wid, f"Загружен · установлено модов: {installed_count}")
+            for wid, token, key, reason in missing:
+                self.emit("dependency_note", wid, token, key, reason)
+            self.emit(
+                "status",
+                f"Готово: установлено модов: {len(ordered)}. "
+                "Порядок учтён только для найденных internal Mod ID.",
+            )
         except subprocess.TimeoutExpired:
+            LOGGER.exception("SteamCMD bootstrap timed out")
             self.emit("error", "SteamCMD не ответил за 30 минут. Проверь интернет и повтори попытку.")
         except Exception as exc:
+            LOGGER.exception("Workshop worker failed")
             self.emit("error", str(exc))
         finally:
             self.emit("finished")
+
+    def _handle_dependency_note(self, wid, token, key, reason):
+        collection_name = getattr(self, "download_collection", self.current_collection)
+        warning = f"{key}: {token} — {reason}"
+        for mod in self.state["collections"].setdefault(collection_name, []):
+            if mod["workshop_id"] == wid and warning not in mod.setdefault("warnings", []):
+                mod["warnings"].append(warning)
+        self.status.set(f"Предупреждение для Workshop {wid}: {key} «{token}».")
+        if collection_name == self.current_collection:
+            self.refresh_mods()
+        self.save_state()
 
     def poll_events(self):
         try:
@@ -547,28 +912,50 @@ class ModManager:
                     self.status.set(data[0])
                 elif kind == "dependency":
                     wid = data[0]
-                    if not any(m["workshop_id"] == wid for m in self.mods):
-                        self.mods.append({"workshop_id": wid, "mod_id": "", "title": "Зависимость Workshop",
-                                          "status": "Автодобавлена", "compatibility": "", "auto_added": True})
-                        self.tree.insert("", "end", iid=wid, values=(wid, "—", "Зависимость Workshop", "—", "Автодобавлена"))
+                    collection_name = getattr(self, "download_collection", self.current_collection)
+                    target_mods = self.state["collections"].setdefault(collection_name, [])
+                    if not any(m["workshop_id"] == wid for m in target_mods):
+                        target_mods.append({
+                            "workshop_id": wid, "mod_id": "",
+                            "title": "Зависимость Workshop",
+                            "status": "Автодобавлена · ожидает проверки",
+                            "compatibility": "", "auto_added": True,
+                        })
+                        if collection_name == self.current_collection:
+                            self.refresh_mods()
                         self.save_state()
                 elif kind == "item_meta":
                     wid, modid, title, compat = data
-                    for m in self.mods:
+                    collection_name = getattr(self, "download_collection", self.current_collection)
+                    for m in self.state["collections"].setdefault(collection_name, []):
                         if m["workshop_id"] == wid:
                             m.update({"mod_id": modid, "title": title, "compatibility": compat})
-                    self.refresh_mods()
+                    if collection_name == self.current_collection:
+                        self.refresh_mods()
                     self.save_state()
                 elif kind == "item_status":
                     wid, status = data
-                    for m in self.mods:
+                    collection_name = getattr(self, "download_collection", self.current_collection)
+                    for m in self.state["collections"].setdefault(collection_name, []):
                         if m["workshop_id"] == wid:
                             m["status"] = status
-                    self.refresh_mods()
+                    if collection_name == self.current_collection:
+                        self.refresh_mods()
                     self.save_state()
                 elif kind == "dependency_note":
-                    wid, token, key = data
-                    self.status.set(f"В mod.info мода {wid} найдено {key}: {token}. Проверяю связь по Workshop ID/Mod ID.")
+                    wid, token, key, reason = data
+                    self._handle_dependency_note(wid, token, key, reason)
+                elif kind == "warning":
+                    wid, warning = data
+                    collection_name = getattr(self, "download_collection", self.current_collection)
+                    if wid:
+                        for mod in self.state["collections"].setdefault(collection_name, []):
+                            if mod["workshop_id"] == wid and warning not in mod.setdefault("warnings", []):
+                                mod["warnings"].append(warning)
+                        if collection_name == self.current_collection:
+                            self.refresh_mods()
+                        self.save_state()
+                    self.status.set(warning)
                 elif kind == "error":
                     messagebox.showerror("Ошибка загрузки", data[0])
                     self.status.set("Загрузка завершилась с ошибкой.")
@@ -576,23 +963,30 @@ class ModManager:
                     self.busy = False
                     self.progress.stop()
                     self.download_button.configure(state="normal")
+                    self.home_download_button.configure(state="normal")
                     self.save_state()
+                if self.active_page == "Главная":
+                    self.refresh_home()
         except queue.Empty:
             pass
-        self.root.after(120, self.poll_events)
+        except Exception as exc:
+            LOGGER.exception("Could not process a Tkinter event")
+            self.status.set(f"Не удалось обработать событие: {exc}")
+        finally:
+            self.root.after(120, self.poll_events)
 
     def export_collection(self):
-        if not self.mods:
-            messagebox.showinfo("Экспорт", "Коллекция пустая.")
-            return
         path = filedialog.asksaveasfilename(defaultextension=".pzcollection",
             filetypes=[("PZ collection", "*.pzcollection"), ("JSON", "*.json")])
         if not path:
             return
-        data = {"format": "freakyfacekidd-pzcollection", "format_version": 2,
-                "collection_name": self.current_collection, "game_version": self.game_version.get(),
-                "mods": [{"workshop_id": m["workshop_id"], "mod_id": m.get("mod_id", ""),
-                          "title": m.get("title", "")} for m in self.mods]}
+        metadata = self.state.setdefault("collection_metadata", {}).get(
+            self.current_collection, {}
+        )
+        sources = metadata.get("imported_sources", []) if isinstance(metadata, dict) else []
+        data = build_collection_payload(
+            self.current_collection, self.game_version.get(), self.mods, sources
+        )
         Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         self.status.set(f"Экспортировано: {path}")
 
@@ -601,24 +995,37 @@ class ModManager:
         if not path:
             return
         try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            added = 0
-            for entry in data.get("mods", []):
-                wid = str(entry.get("workshop_id", "")).strip()
-                if not wid.isdigit() or any(m["workshop_id"] == wid for m in self.mods):
-                    continue
-                self.mods.append({"workshop_id": wid, "mod_id": entry.get("mod_id", ""),
-                                  "title": entry.get("title", "Workshop item"),
-                                  "status": "Ожидает загрузки", "compatibility": ""})
-                added += 1
+            payload = decode_collection_payload(Path(path).read_text(encoding="utf-8"))
+            result = import_collection_into_state(self.state, self.current_collection, payload)
+            if result["game_version"]:
+                self.game_version.set(result["game_version"])
             self.refresh_mods()
             self.save_state()
-            self.status.set(f"Импортировано модов: {added}. Нажми «Скачать коллекцию».")
+            source = result["source_name"] or "без названия"
+            self.status.set(
+                f"Импорт «{source}» в «{self.current_collection}»: "
+                f"добавлено {result['added']} модов; всего {result['total']}."
+            )
+            self.refresh_home()
         except Exception as exc:
             messagebox.showerror("Импорт", str(exc))
 
 
-if __name__ == "__main__":
+def run_app():
+    configure_logging()
     root = tk.Tk()
-    app = ModManager(root)
+    try:
+        ModManager(root)
+    except Exception as exc:
+        LOGGER.exception("Application startup failed")
+        try:
+            messagebox.showerror("Ошибка запуска Pz Downloads", str(exc))
+        finally:
+            root.destroy()
+        return 1
     root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_app())
