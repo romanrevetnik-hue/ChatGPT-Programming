@@ -112,6 +112,33 @@ class FakeWidget:
         if command:
             return command()
 
+    def winfo_exists(self):
+        return True
+
+    def winfo_children(self):
+        return list(self.children)
+
+    def winfo_class(self):
+        return self.__class__.__name__
+
+    def iconbitmap(self, **_kwargs):
+        return None
+
+    def iconphoto(self, *_args):
+        return None
+
+    def destroy(self):
+        return None
+
+    def mainloop(self):
+        return None
+
+    def update(self):
+        return None
+
+    def update_idletasks(self):
+        return None
+
 
 class FakeStyle:
     def theme_use(self, _theme):

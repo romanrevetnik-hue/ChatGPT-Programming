@@ -4,8 +4,10 @@ from unittest import mock
 from pathlib import Path
 
 from mod_manager_core import (
+    apply_collection_to_mods_folder,
     build_collection_payload,
     check_compatibility,
+    collect_internal_dependencies,
     decode_collection_payload,
     dedupe_workshop_ids,
     discover_mod_records,
@@ -389,6 +391,93 @@ class LibraryTests(unittest.TestCase):
     def test_windows_reserved_names_are_made_safe(self):
         self.assertEqual(safe_folder_name("CON"), "_CON")
         self.assertEqual(safe_folder_name("LPT1.txt"), "_LPT1.txt")
+
+    def test_dependency_records_separate_source_and_status(self):
+        entries = [
+            {
+                "workshop_id": "3809306528",
+                "mod_id": "Viewpoint",
+                "title": "Project Viewpoint",
+                "info": {"require": "ZombieBuddy"},
+            },
+            {
+                "workshop_id": "111",
+                "mod_id": "ZombieBuddy",
+                "title": "ZombieBuddy",
+                "info": {},
+            },
+        ]
+        records = collect_internal_dependencies(entries)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["source"], "mod.info:require")
+        self.assertEqual(records[0]["owner_title"], "Project Viewpoint")
+        self.assertEqual(records[0]["dependency_mod_id"], "ZombieBuddy")
+        self.assertEqual(records[0]["status"], "найдена")
+
+    def test_missing_dependency_does_not_guess_workshop_id(self):
+        records = collect_internal_dependencies([{
+            "workshop_id": "3809306528",
+            "mod_id": "Viewpoint",
+            "title": "Project Viewpoint",
+            "info": {"require": "MissingMod"},
+        }])
+        self.assertEqual(records[0]["status"], "отсутствует")
+        self.assertEqual(records[0]["workshop_id"], "")
+
+    def test_apply_collection_switch_preserves_unknown_folder_and_removes_old_managed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods = root / "mods"
+            source_a = root / "library" / "A"
+            source_b = root / "library" / "B"
+            self.write_mod(source_a, "alpha", "alpha")
+            self.write_mod(source_b, "beta", "beta")
+            (mods / "unknown-user-mod").mkdir(parents=True)
+            (mods / "unknown-user-mod" / "keep.txt").write_text("keep")
+
+            managed = apply_collection_to_mods_folder(
+                mods, [(source_a, "alpha")], []
+            )
+            self.assertTrue((mods / "alpha" / "mod.info").is_file())
+            managed = apply_collection_to_mods_folder(
+                mods, [(source_b, "beta")], managed
+            )
+            self.assertFalse((mods / "alpha").exists())
+            self.assertTrue((mods / "beta" / "mod.info").is_file())
+            self.assertEqual(
+                (mods / "unknown-user-mod" / "keep.txt").read_text(),
+                "keep",
+            )
+
+    def test_apply_collection_rolls_back_partial_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods = root / "mods"
+            source_a = root / "library" / "A"
+            source_b = root / "library" / "B"
+            self.write_mod(source_a, "alpha", "alpha")
+            self.write_mod(source_b, "beta", "beta")
+            apply_collection_to_mods_folder(mods, [(source_a, "alpha")], [])
+
+            real_replace = __import__("os").replace
+            calls = []
+
+            def fail_second_replace(source_path, target_path):
+                calls.append((source_path, target_path))
+                if len(calls) == 2:
+                    raise OSError("simulated partial switch failure")
+                return real_replace(source_path, target_path)
+
+            with mock.patch("mod_manager_core.os.replace", side_effect=fail_second_replace):
+                with self.assertRaises(OSError):
+                    apply_collection_to_mods_folder(
+                        mods,
+                        [(source_b, "beta")],
+                        ["alpha"],
+                    )
+
+            self.assertTrue((mods / "alpha" / "mod.info").is_file())
+            self.assertFalse((mods / "beta").exists())
 
 
 class ZipSafetyTests(unittest.TestCase):

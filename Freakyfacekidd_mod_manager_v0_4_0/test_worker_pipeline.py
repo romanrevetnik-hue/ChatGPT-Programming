@@ -344,8 +344,8 @@ class WorkerPipelineTests(unittest.TestCase):
         events = self.queued_events()
         warnings = [event for event in events if event[0] == "dependency_note"]
         self.assertEqual(len(warnings), 1)
-        self.assertEqual(warnings[0][1][0:3], ("111111", "missing_internal_mod", "require"))
-        self.assertIn("не выполняется", warnings[0][1][3])
+        self.assertEqual(warnings[0][1][0:3], ("111111", "missing_internal_mod", "mod.info:require"))
+        self.assertIn("не создаётся", warnings[0][1][3])
 
 
 if __name__ == "__main__":

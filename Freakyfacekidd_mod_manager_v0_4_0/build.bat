@@ -10,7 +10,7 @@ if errorlevel 1 goto :failed
 python -m pip install --upgrade pyinstaller
 if errorlevel 1 goto :failed
 
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name "Pz_Downloads" --log-level INFO main.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --icon assets\pz-downloads.ico --add-data "assets\pz-downloads.png;assets" --name "Pz_Downloads" --log-level INFO main.py
 if errorlevel 1 goto :failed
 
 if not exist "dist\Pz_Downloads.exe" goto :failed

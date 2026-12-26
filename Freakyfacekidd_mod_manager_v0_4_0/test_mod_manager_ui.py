@@ -72,7 +72,7 @@ class TkinterSmokeTests(unittest.TestCase):
             "create_collection", "rename_collection", "delete_collection",
             "add_mod", "remove_selected", "download", "import_collection",
             "export_collection", "browse", "browse_game", "save_settings",
-            "refresh_library",
+            "refresh_library", "apply_and_play",
         }.issubset(callback_names))
 
         for name, button in self.app.nav_buttons.items():
@@ -217,6 +217,43 @@ class TkinterSmokeTests(unittest.TestCase):
         self.assertEqual(
             [entry["workshop_id"] for entry in payload["mods"]],
             ["222222"],
+        )
+
+    def test_theme_is_saved_and_applied(self):
+        self.app.set_theme("dark")
+        self.assertEqual(self.app.theme.get(), "dark")
+        persisted = json.loads(
+            (self.root_dir / "appdata" / "manager_state.json").read_text()
+        )
+        self.assertEqual(persisted["theme"], "dark")
+
+    def test_apply_collection_uses_library_without_starting_download(self):
+        from mod_manager_core import discover_mod_records, store_library_item
+
+        source = self.root_dir / "source"
+        mod_folder = source / "Alpha"
+        mod_folder.mkdir(parents=True)
+        (mod_folder / "mod.info").write_text("name=Alpha\nid=alpha\n", encoding="utf-8")
+        (mod_folder / "file.txt").write_text("alpha", encoding="utf-8")
+        store_library_item(
+            self.app.library_dir,
+            "123456",
+            discover_mod_records("123456", mod_folder, "42.23"),
+        )
+        self.app.state["collections"]["Current"] = [{
+            "workshop_id": "123456",
+            "mod_id": "alpha",
+            "title": "Alpha",
+        }]
+        destination = self.root_dir / "active-mods"
+        self.app.destination.set(str(destination))
+        with mock.patch.object(main.threading, "Thread") as thread:
+            self.assertTrue(self.app.apply_collection(launch=False))
+        thread.assert_not_called()
+        self.assertTrue((destination / "alpha" / "mod.info").is_file())
+        self.assertEqual(
+            self.app.state["applied_collection"],
+            "Current",
         )
 
     def test_download_button_starts_worker_and_disables_actions(self):
