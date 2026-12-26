@@ -1,0 +1,68 @@
+name: Pz Downloads Windows validation
+
+on:
+  push:
+    paths:
+      - "Freakyfacekidd_mod_manager_v0_4_0/**"
+      - ".github/workflows/pz-downloads-windows.yml"
+  pull_request:
+    paths:
+      - "Freakyfacekidd_mod_manager_v0_4_0/**"
+      - ".github/workflows/pz-downloads-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-validation:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project and packaging dependencies
+        working-directory: Freakyfacekidd_mod_manager_v0_4_0
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run complete test suite
+        working-directory: Freakyfacekidd_mod_manager_v0_4_0
+        run: python -m unittest discover -v
+
+      - name: Run real native Windows Tk smoke test
+        working-directory: Freakyfacekidd_mod_manager_v0_4_0
+        run: python -m unittest test_windows_gui -v
+
+      - name: Compile all Python files
+        working-directory: Freakyfacekidd_mod_manager_v0_4_0
+        run: python -m py_compile main.py mod_manager_core.py test_mod_manager_core.py test_mod_manager_ui.py test_worker_pipeline.py test_ui_support.py test_windows_gui.py
+
+      - name: Build Windows executable
+        working-directory: Freakyfacekidd_mod_manager_v0_4_0
+        shell: cmd
+        run: build.bat
+
+      - name: Verify executable
+        working-directory: Freakyfacekidd_mod_manager_v0_4_0
+        shell: pwsh
+        run: |
+          $exe = "dist\Pz_Downloads.exe"
+          if (!(Test-Path $exe)) { throw "PyInstaller did not create $exe" }
+          $size = (Get-Item $exe).Length
+          if ($size -le 0) { throw "The executable is empty" }
+          Write-Host "Created $exe ($size bytes)"
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pz-Downloads-Windows-EXE
+          path: Freakyfacekidd_mod_manager_v0_4_0/dist/Pz_Downloads.exe
+          if-no-files-found: error
+          retention-days: 14
