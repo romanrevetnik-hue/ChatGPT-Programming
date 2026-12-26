@@ -93,13 +93,15 @@ class ModManager:
         icon_ico = ASSET_DIR / "pz-downloads.ico"
         if icon_ico.exists() and os.name == "nt":
             try:
-                self.root.iconbitmap(default=str(icon_ico))
+                if hasattr(self.root, "iconbitmap"):
+                    self.root.iconbitmap(default=str(icon_ico))
             except (tk.TclError, RuntimeError):
                 pass
         if icon_png.exists():
             try:
                 self.app_icon = tk.PhotoImage(file=str(icon_png))
-                self.root.iconphoto(True, self.app_icon)
+                if hasattr(self.root, "iconphoto"):
+                    self.root.iconphoto(True, self.app_icon)
             except (tk.TclError, RuntimeError):
                 pass
         self.root.geometry("1180x790")
