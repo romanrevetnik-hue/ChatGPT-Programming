@@ -397,32 +397,37 @@ class WorkerPipelineTests(unittest.TestCase):
             for event in events
         ))
 
-    def test_required_item_cycle_is_scanned_once_and_deduplicated(self):
+    def test_required_items_are_reported_without_auto_adding_or_downloading(self):
         self.cache_mod("111111", "Root", "root_mod")
-        self.cache_mod("222222", "Required", "required_mod")
         calls = []
 
         def required_items(workshop_id):
             calls.append(workshop_id)
-            if workshop_id == "111111":
-                return ["222222", "222222"]
-            return ["111111"]
+            return ["222222", "222222"]
 
         with mock.patch("main.scrape_required_workshop_ids", side_effect=required_items), \
              mock.patch.object(self.app, "ensure_steamcmd") as ensure:
             self.app.worker([{"workshop_id": "111111"}], "42.23", str(self.root / "mods"))
 
         ensure.assert_not_called()
-        self.assertEqual(calls, ["111111", "222222"])
+        self.assertEqual(calls, ["111111"])
         events = self.queued_events()
-        dependency_events = [event for event in events if event[0] == "dependency"]
-        self.assertEqual(len(dependency_events), 1)
-        self.assertEqual(dependency_events[0][1][0], "222222")
+        self.assertFalse(any(event[0] == "dependency" for event in events))
+        dependencies = [
+            event[1][0] for event in events if event[0] == "dependency_status"
+        ]
+        self.assertEqual(len(dependencies), 1)
+        self.assertEqual(dependencies[0]["workshop_id"], "222222")
+        self.assertEqual(dependencies[0]["status"], "отсутствует")
+        self.assertEqual(
+            dependencies[0]["workshop_url"],
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=222222",
+        )
         installed_ids = [
             event[1][0] for event in events
             if event[0] == "item_status" and event[1][1].startswith("Загружен")
         ]
-        self.assertEqual(set(installed_ids), {"111111", "222222"})
+        self.assertEqual(set(installed_ids), {"111111"})
 
     def test_required_items_network_error_is_emitted_as_warning(self):
         self.cache_mod("111111", "Root", "root_mod")
@@ -433,7 +438,9 @@ class WorkerPipelineTests(unittest.TestCase):
         ensure.assert_not_called()
         events = self.queued_events()
         self.assertTrue(any(
-            event[0] == "warning" and "offline" in event[1][1]
+            event[0] == "dependency_status"
+            and event[1][0]["status"] == "не проверена"
+            and "offline" in event[1][0]["details"]
             for event in events
         ))
 
@@ -448,13 +455,6 @@ class WorkerPipelineTests(unittest.TestCase):
             self.app.worker([{"workshop_id": "111111"}], "42.23", str(self.root / "mods"))
 
         events = self.queued_events()
-        self.assertTrue(any(
-            event[0] == "warning"
-            and event[1][1] == (
-                "Не удалось проверить зависимость: Steam временно ограничил запросы"
-            )
-            for event in events
-        ))
         self.assertFalse(any(
             event[0] == "dependency_status" and event[1][0]["status"] == "отсутствует"
             for event in events
@@ -470,6 +470,66 @@ class WorkerPipelineTests(unittest.TestCase):
         )
         self.assertTrue(all(not record["workshop_id"] for record in temporary))
         self.assertTrue((self.root / "mods" / "root_mod" / "mod.info").is_file())
+
+    def test_manual_dependency_check_reports_collection_membership_without_downloads(self):
+        self.app.state = {"collections": {"Current": [
+            {"workshop_id": "111111", "title": "Primary", "mod_id": "primary"},
+            {"workshop_id": "222222", "title": "Selected dependency", "mod_id": "dep"},
+        ]}}
+        self.app.current_collection = "Current"
+        with mock.patch(
+            "main.scrape_required_workshop_ids",
+            side_effect=lambda wid: ["222222", "333333"] if wid == "111111" else [],
+        ), mock.patch.object(self.app, "ensure_steamcmd") as ensure:
+            self.app.dependency_worker(
+                "Current", self.app.state["collections"]["Current"],
+                str(self.app.library_dir), "",
+            )
+
+        ensure.assert_not_called()
+        events = self.queued_events()
+        records = [
+            event[1][0] for event in events if event[0] == "dependency_status"
+        ]
+        required = {
+            record["workshop_id"]: record
+            for record in records
+            if record["source"] == "Steam Workshop · Required Items"
+        }
+        self.assertEqual(required["222222"]["status"], "в коллекции")
+        self.assertEqual(required["333333"]["status"], "отсутствует")
+        self.assertEqual(
+            required["333333"]["workshop_url"],
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=333333",
+        )
+        self.assertEqual(
+            [item["workshop_id"] for item in self.app.state["collections"]["Current"]],
+            ["111111", "222222"],
+        )
+
+    def test_manual_dependency_check_keeps_http_429_as_temporary(self):
+        self.app.events = queue.Queue()
+        with mock.patch(
+            "main.scrape_required_workshop_ids",
+            side_effect=main.SteamRateLimitError("Steam temporarily rate-limited"),
+        ):
+            self.app.dependency_worker(
+                "Current", [{"workshop_id": "111111", "title": "Primary"}],
+                str(self.app.library_dir), "",
+            )
+
+        events = self.queued_events()
+        records = [
+            event[1][0] for event in events if event[0] == "dependency_status"
+        ]
+        rate_limited = [
+            record for record in records if record["source"] == "Steam Workshop"
+        ]
+        self.assertEqual(len(rate_limited), 1)
+        self.assertEqual(rate_limited[0]["status"], "проверка временно недоступна")
+        self.assertFalse(rate_limited[0]["workshop_id"])
+        self.assertTrue(any(record["status"] == "не проверена" for record in records))
+        self.assertTrue(any(event[0] == "dependency_check_finished" for event in events))
 
     def test_internal_dependency_matches_an_already_installed_mod_id(self):
         self.cache_mod("111111", "Root", "root_mod", require="DamnLib")
