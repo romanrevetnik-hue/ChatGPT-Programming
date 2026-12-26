@@ -20,6 +20,8 @@ class TkinterSmokeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root_dir = Path(self.temp.name)
+        FakeStyle.configured.clear()
+        FakeStyle.mapped.clear()
         self.patches = [
             mock.patch.object(main.tk, "Frame", FakeWidget),
             mock.patch.object(main.tk, "Button", FakeWidget),
@@ -199,6 +201,42 @@ class TkinterSmokeTests(unittest.TestCase):
         self.assertTrue(self.app.root.after_calls)
         self.assertNotIn("Не удалось обработать событие", self.app.status.get())
 
+    def test_temporary_dependency_check_is_not_reported_as_missing(self):
+        self.app.state["collections"]["Current"].append({
+            "workshop_id": "123456", "mod_id": "mod_a", "title": "Mod A",
+        })
+        self.app.download_collection = "Current"
+        self.app.events.put(("dependency_status", ({
+            "owner_workshop_id": "123456",
+            "owner_title": "Mod A",
+            "owner_mod_id": "mod_a",
+            "dependency_mod_id": "Required Items",
+            "source": "Steam Workshop",
+            "workshop_id": "",
+            "status": "проверка временно недоступна",
+            "details": "Не удалось проверить зависимость: Steam временно ограничил запросы",
+        },)))
+
+        self.app.poll_events()
+
+        item = self.app.state["collections"]["Current"][0]
+        self.assertEqual(item["dependencies"][0]["status"], "проверка временно недоступна")
+        self.assertEqual(
+            item["warnings"],
+            ["Не удалось проверить зависимость: Steam временно ограничил запросы"],
+        )
+
+    def test_downloaded_mod_folders_are_persisted_as_launcher_managed(self):
+        self.app.download_collection = "Current"
+        self.app.events.put(("managed_folder", ("alpha",)))
+        self.app.poll_events()
+
+        self.assertEqual(self.app.state["managed_mod_folders"], ["alpha"])
+        state = json.loads(
+            (self.root_dir / "appdata" / "manager_state.json").read_text()
+        )
+        self.assertEqual(state["managed_mod_folders"], ["alpha"])
+
     def test_required_item_event_is_added_to_collection_and_exported(self):
         self.app.download_collection = "Current"
         self.app.events.put(("dependency", ("222222",)))
@@ -220,12 +258,65 @@ class TkinterSmokeTests(unittest.TestCase):
         )
 
     def test_theme_is_saved_and_applied(self):
-        self.app.set_theme("dark")
-        self.assertEqual(self.app.theme.get(), "dark")
+        nested_label = self.app.home_collection
+        for theme in ("dark", "light", "light", "dark", "light", "dark"):
+            self.app.set_theme(theme)
+            dark = theme == "dark"
+            self.assertEqual(
+                nested_label.cget("bg"),
+                "#202b3a" if dark else "#ffffff",
+            )
+            self.assertEqual(
+                nested_label.cget("fg"),
+                "#e6edf7" if dark else "#203149",
+            )
+            self.assertEqual(
+                FakeStyle.configured["Treeview"]["background"],
+                "#171f2b" if dark else "#ffffff",
+            )
+
+            dynamic = FakeWidget(nested_label.master, bg="#ffffff", fg="#263449")
+            self.app.root.event_generate("<Map>", widget=dynamic)
+            self.assertEqual(dynamic.cget("bg"), "#202b3a" if dark else "#ffffff")
+            self.assertEqual(dynamic.cget("fg"), "#e6edf7" if dark else "#263449")
+
         persisted = json.loads(
             (self.root_dir / "appdata" / "manager_state.json").read_text()
         )
         self.assertEqual(persisted["theme"], "dark")
+
+    def test_theme_covers_canvas_text_buttons_menus_and_popup_windows(self):
+        widget_types = {
+            name: type(name, (FakeWidget,), {})
+            for name in ("Canvas", "Text", "Button", "Menu", "Toplevel")
+        }
+        widgets = {
+            name: widget_type(
+                self.app.home_collection.master,
+                bg="#ffffff",
+                fg="#263449",
+                activebackground="#f1f5f9",
+                activeforeground="#314158",
+            )
+            for name, widget_type in widget_types.items()
+        }
+
+        self.app.set_theme("dark")
+        for name, widget in widgets.items():
+            self.app.root.event_generate("<Map>", widget=widget)
+            self.assertEqual(
+                widget.cget("bg"),
+                "#202b3a",
+                name,
+            )
+            self.assertEqual(widget.cget("fg"), "#e6edf7", name)
+            self.assertEqual(widget.cget("activebackground"), "#344155", name)
+
+        self.app.set_theme("light")
+        for widget in widgets.values():
+            self.assertEqual(widget.cget("bg"), "#ffffff")
+            self.assertEqual(widget.cget("fg"), "#263449")
+            self.assertEqual(widget.cget("activebackground"), "#f1f5f9")
 
     def test_apply_collection_uses_library_without_starting_download(self):
         from mod_manager_core import discover_mod_records, store_library_item
@@ -255,6 +346,68 @@ class TkinterSmokeTests(unittest.TestCase):
             self.app.state["applied_collection"],
             "Current",
         )
+
+    def test_play_switches_real_mod_directories_and_preserves_unmanaged_files(self):
+        from mod_manager_core import discover_mod_records, store_library_item
+
+        destination = self.root_dir / "active-mods"
+        user_mod = destination / "user-mod"
+        user_mod.mkdir(parents=True)
+        (user_mod / "keep.txt").write_text("user files", encoding="utf-8")
+        for workshop_id, folder_name, mod_id in (
+            ("111111", "Alpha", "alpha"),
+            ("222222", "Beta", "beta"),
+        ):
+            source = self.root_dir / "source" / workshop_id / folder_name
+            source.mkdir(parents=True)
+            (source / "mod.info").write_text(
+                f"name={folder_name}\nid={mod_id}\n", encoding="utf-8"
+            )
+            (source / "file.txt").write_text(mod_id, encoding="utf-8")
+            store_library_item(
+                self.app.library_dir, workshop_id,
+                discover_mod_records(workshop_id, source, "42.23"),
+            )
+
+        self.app.state["collections"] = {
+            "Alpha Collection": [{"workshop_id": "111111", "mod_id": "alpha", "title": "Alpha"}],
+            "Beta Collection": [{"workshop_id": "222222", "mod_id": "beta", "title": "Beta"}],
+        }
+        self.app.refresh_collections()
+        self.app.collection_combo.set("Alpha Collection")
+        self.app.on_collection_change()
+        self.app.destination.set(str(destination))
+
+        self.assertTrue(self.app.apply_collection())
+        self.assertEqual((destination / "alpha" / "file.txt").read_text(), "alpha")
+        self.assertEqual(self.app.state["managed_mod_folders"], ["alpha"])
+
+        self.app.collection_combo.set("Beta Collection")
+        self.app.on_collection_change()
+        self.assertTrue(self.app.apply_collection())
+        self.assertFalse((destination / "alpha").exists())
+        self.assertEqual((destination / "beta" / "file.txt").read_text(), "beta")
+        self.assertEqual((user_mod / "keep.txt").read_text(), "user files")
+        self.assertEqual(self.app.state["managed_mod_folders"], ["beta"])
+        self.assertEqual(self.app.state["applied_collection"], "Beta Collection")
+
+    def test_failed_play_does_not_launch_or_mark_collection_active(self):
+        self.app.state["collections"]["Current"] = [{
+            "workshop_id": "3863130695", "mod_id": "", "title": "Missing mod",
+        }]
+        self.app.game_directory.set(str(self.root_dir / "game"))
+        game = self.root_dir / "game"
+        game.mkdir()
+        (game / "ProjectZomboid64.exe").write_bytes(b"test executable placeholder")
+        self.app.destination.set(str(self.root_dir / "active-mods"))
+
+        with mock.patch.object(main.subprocess, "Popen") as launch, \
+             mock.patch.object(main.messagebox, "showerror"):
+            self.assertFalse(self.app.apply_collection(launch=True))
+
+        launch.assert_not_called()
+        self.assertNotIn("applied_collection", self.app.state)
+        self.assertFalse((self.root_dir / "active-mods").exists())
 
     def test_download_button_starts_worker_and_disables_actions(self):
         self.app.state["collections"]["Current"].append({
